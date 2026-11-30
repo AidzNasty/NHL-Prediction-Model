@@ -120,6 +120,55 @@ If scraping fails with FK violation, check:
 
 ---
 
+## Team Model v2 (2026-11-30) — early-season / low-confidence fix
+
+**Problem**: 2026-27 live accuracy slid from ~65% to ~59%, mostly on <55% picks.
+**Diagnosis** (walk-forward replay of the exact v1 code, every game predicted
+from earlier games only): v1 put 49% of 2026-27 games under 55% confidence and
+its log-loss (0.6905) was *worse than plain Elo* (0.6763). The RF/GB ensemble
+was overfitting season-to-date stats built from 5-15 games (home/road splits,
+GF/GA, record); November was its worst month (53.4%).
+
+**Changes** (`pit_features.py`, `team_model.py`):
+- Season-to-date points%, goal diff and shot share are shrunk toward the team's
+  prior-season level (10 pseudo-games) -> stable from opening night.
+- Shot share (SF / (SF+SA)) from `GameStats.Shots`: season-to-date + last-10.
+- Exponentially-weighted goal diff / shot share that carries across seasons.
+- Elo retuned: K 6 -> 8, between-season regression 0.30 -> 0.50.
+- b2b derived from rest days (same in training and live).
+- Winner model = L2 logistic regression (C=0.02) on 10 features
+  (`WINNER_FEATURES`); isotonic calibration removed (LR is already calibrated).
+- Score / OT models unchanged (they still use the full feature table).
+
+**Walk-forward results** (weekly retrain; 2023-24 used as warm-up history):
+
+| Season | v1 | v2 |
+|---|---|---|
+| 2024-25 | 59.1% | 59.3% |
+| 2025-26 | 52.5% | 55.0% |
+| 2026-27 (to 11-29) | 57.0% | 58.1% |
+| All (n=3054), log-loss | 56.0%, 0.6790 | 57.3%, 0.6711 |
+
+Tiers (all 3 seasons): v1 <55% 51.6% (61% of games) / 55-65% 59.7% / >=65% 67.3%;
+v2 <55% 50.9% (31% of games) / 55-65% 55.2% / >=65% 69.9% (23% of games).
+
+**Caveats**
+- The gain depends on `GameStats.Shots`. With no shots v2 is *worse* than v1.
+  Training now prints shot coverage per season; keep it >= 90%.
+- <55% picks are coin flips by definition (a calibrated 52% pick wins ~52%).
+  v2 improves accuracy by moving games OUT of that tier, not by making that
+  tier itself more accurate.
+- Tried and rejected (no measurable gain): starting-goalie save% (actual or
+  projected starter), shootout-adjusted goals, venue splits, recency weighting,
+  gradient-boosted trees.
+- After the first v2 retrain, update the hardcoded "57.8%" holdout figure in
+  `web/server.py`, `web/static/app.js` and `app.py`.
+- `load_games` now also reads 2023-24 if present; backfilling that season
+  into `Games`/`GameStats` gives Elo and the priors a warm start (small gain
+  in testing: 2025-26 +0.1 pt, 2026-27 +0.7 pt).
+
+---
+
 ## Player Accuracy Notes
 - `PlayerPredictions` only has data from 2026-03-25 onwards (model newly generating these)
 - Scratched players (not in boxscore) are recorded as 0 goals/assists/points

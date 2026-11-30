@@ -23,6 +23,16 @@ History (why this was rewritten, 2026-07):
   on 2025-26, above both the always-home (52.2%) and Elo-only (54.1%)
   baselines.
 
+v2 (2026-11): the winner probability is now a strongly-regularised
+logistic regression on a compact, low-noise feature set
+(pit_features.WINNER_FEATURES: Elo, rest, prior-shrunk record / goal diff /
+shot share, cross-season EW form, last-10 goal diff + shot share).
+Walk-forward on 2024-25..2026-27 the old RF/GB/LR + isotonic ensemble
+overfit noisy early-season stats: 41-49% of picks fell under 55%
+confidence and its log-loss was worse than plain Elo. The LR is
+naturally calibrated, so the isotonic step (which produced plateaus of
+identical probabilities) is gone. See backtest.py.
+
 Public interface is unchanged (train / predict_game / save / load and the
 predict_game return keys) so train_and_predict.py and the dashboard keep
 working. NOTE: advanced-stat diagnostics (xGF_diff, GSAX_diff) no longer
@@ -41,37 +51,67 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression
-from sklearn.isotonic import IsotonicRegression
-from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import accuracy_score, log_loss, brier_score_loss, mean_absolute_error
 from sklearn.preprocessing import StandardScaler
 from scipy.stats import poisson
 
 from pit_features import (
     load_games, build_feature_table, compute_live_elo,
-    build_live_feature_row,
+    build_live_feature_row, WINNER_FEATURES,
 )
 
 MODEL_FILE = "nhl_team_model.pkl"
+MODEL_VERSION = 2
 
-# Ensemble blend weights for the winner probability (validated in backtest.py)
-W_RF, W_GB, W_LR = 0.4, 0.4, 0.2
+# Winner-model regularisation (walk-forward tuned; smaller = stronger)
+WINNER_C = 0.02
+
+
+class WinnerModel:
+    """
+    P(home win) model: standardise WINNER_FEATURES -> L2 logistic regression.
+    Takes the FULL feature DataFrame and selects its own columns, so every
+    caller (daily train, backtest, backfills) uses the identical recipe.
+    """
+
+    def __init__(self, features=None, C=WINNER_C):
+        self.features = list(features or WINNER_FEATURES)
+        self.C = C
+        self.scaler = None
+        self.lr = None
+
+    def fit(self, X, y, sample_weight=None):
+        Xf = np.asarray(X[self.features], dtype=float)
+        self.scaler = StandardScaler().fit(Xf)
+        self.lr = LogisticRegression(C=self.C, max_iter=2000)
+        self.lr.fit(self.scaler.transform(Xf), y, sample_weight=sample_weight)
+        return self
+
+    def predict_proba(self, X):
+        """Returns P(home win) as a 1-D array."""
+        Xf = np.asarray(X[self.features], dtype=float)
+        return self.lr.predict_proba(self.scaler.transform(Xf))[:, 1]
+
+    def coefficients(self):
+        return pd.Series(self.lr.coef_[0], index=self.features)
+
+
+def fit_winner(X, y, sample_weight=None):
+    """Fit the production winner model on a full feature DataFrame."""
+    return WinnerModel().fit(X, y, sample_weight=sample_weight)
 
 
 class TeamModel:
 
     def __init__(self):
-        self.rf_model         = None
-        self.gb_model         = None
-        self.lr_model         = None
+        self.winner_model     = None   # WinnerModel (P(home win))
         self.home_score_model = None
         self.away_score_model = None
         self.ot_model         = None
         self.scaler           = None
-        self.calibrator       = None   # isotonic map: raw ensemble prob -> calibrated
         self.feature_names    = None
         self.trained_date     = None
         self.training_games   = 0
@@ -88,71 +128,12 @@ class TeamModel:
 
     # ── model factories ───────────────────────────────────────
     @staticmethod
-    def _rf():
-        return RandomForestClassifier(
-            n_estimators=400, max_depth=8, min_samples_leaf=15,
-            max_features="sqrt", random_state=42, n_jobs=-1)
-
-    @staticmethod
-    def _gb():
-        return GradientBoostingClassifier(
-            n_estimators=300, max_depth=3, learning_rate=0.03,
-            subsample=0.7, min_samples_leaf=20, random_state=42)
-
-    @staticmethod
-    def _lr():
-        return LogisticRegression(C=0.3, max_iter=1000)
-
-    @staticmethod
     def _pois():
         # Expected-goals regressor with Poisson loss (counts are non-negative).
         return HistGradientBoostingRegressor(
             loss="poisson", max_depth=3, learning_rate=0.05,
             max_iter=300, min_samples_leaf=20, l2_regularization=1.0,
             random_state=42)
-
-    def _ensemble_proba(self, X_scaled):
-        """Blended RAW P(home win) from the three winner models."""
-        p = (W_RF * self.rf_model.predict_proba(X_scaled)[:, 1]
-             + W_GB * self.gb_model.predict_proba(X_scaled)[:, 1]
-             + W_LR * self.lr_model.predict_proba(X_scaled)[:, 1])
-        return p
-
-    def _calibrated_proba(self, X_scaled):
-        """Calibrated P(home win). Falls back to raw if no calibrator."""
-        raw = self._ensemble_proba(X_scaled)
-        if self.calibrator is None:
-            return raw
-        cal = self.calibrator.predict(raw)
-        return np.clip(cal, 0.02, 0.98)
-
-    # ── Out-of-fold ensemble probs (time-series, leak-free) ───
-    def _oof_ensemble(self, X_np, y, sw, n_splits=5):
-        """
-        Time-ordered out-of-fold ensemble probabilities. Each fold trains
-        base models only on earlier games and predicts the next block, so
-        the probabilities used to fit the calibrator are genuinely
-        out-of-sample. Returns oof array (NaN where never predicted).
-        """
-        oof = np.full(len(y), np.nan)
-        tss = TimeSeriesSplit(n_splits=n_splits)
-        for tr, te in tss.split(X_np):
-            sc = StandardScaler().fit(X_np[tr])
-            Xtr, Xte = sc.transform(X_np[tr]), sc.transform(X_np[te])
-            rf = self._rf().fit(Xtr, y[tr], sample_weight=sw[tr])
-            gb = self._gb().fit(Xtr, y[tr], sample_weight=sw[tr])
-            lr = self._lr().fit(Xtr, y[tr], sample_weight=sw[tr])
-            oof[te] = (W_RF * rf.predict_proba(Xte)[:, 1]
-                       + W_GB * gb.predict_proba(Xte)[:, 1]
-                       + W_LR * lr.predict_proba(Xte)[:, 1])
-        return oof
-
-    @staticmethod
-    def _fit_calibrator(raw_probs, outcomes):
-        """Isotonic calibrator mapping raw ensemble prob -> P(home win)."""
-        cal = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
-        cal.fit(raw_probs, outcomes)
-        return cal
 
     @staticmethod
     def _poisson_scoreline(lam_h, lam_a, winner_is_home, is_ot, maxg=10):
@@ -217,26 +198,34 @@ class TeamModel:
         sample_weights = np.where(is_playoff == 1, 0.5, 1.0)
 
         print(f"  Games:            {len(X)}")
+        print(f"  Seasons:          {', '.join(sorted(meta['Season'].unique()))}")
+        # Shot-share features need GameStats.Shots; they are the biggest
+        # source of the v2 gain, so make missing coverage impossible to miss.
+        has_shots = (games["HomeShots"].fillna(0) > 0) & (games["AwayShots"].fillna(0) > 0)
+        for season, cov in has_shots.groupby(games["Season"]).mean().items():
+            flag = "" if cov >= 0.9 else "   <-- LOW: run scrape_gamestats.py for this season"
+            print(f"  Shot coverage {season}: {cov:.0%}{flag}")
         print(f"  Features:         {len(self.feature_names)}")
         print(f"  Home win rate:    {y_winner.mean():.1%}")
         print(f"  OT rate:          {y_ot.mean():.1%}")
 
         # ── Temporal holdout for HONEST reporting ─────────────
-        # Test = last ~20% of 2025-26 regular-season games (by date).
-        test_pool = meta[(meta["Season"] == "2025-26") & (meta["IsPlayoff"] == 0)]
+        # Test = last ~20% of the 2025-26 regular season (by date).
+        hold_season = "2025-26"
+        test_pool = meta[(meta["Season"] == hold_season) & (meta["IsPlayoff"] == 0)]
         if len(test_pool) > 50:
             cutoff = test_pool["GameDate"].quantile(0.80)
-            is_2526 = (meta["Season"] == "2025-26").to_numpy()
+            in_season = (meta["Season"] == hold_season).to_numpy()
             dates_np = dates.to_numpy()
             cutoff_np = np.datetime64(cutoff)
             train_mask = dates_np < cutoff_np
-            test_mask  = (dates_np >= cutoff_np) & is_2526 & (is_playoff == 0)
+            test_mask  = (dates_np >= cutoff_np) & in_season & (is_playoff == 0)
             self._report_holdout(X, y_winner, sample_weights,
                                  train_mask, test_mask, cutoff)
             self._report_score_holdout(X, y_home, y_away, sample_weights,
                                        train_mask, test_mask)
         else:
-            print("  (Not enough 2025-26 games for a temporal holdout — "
+            print(f"  (Not enough {hold_season} games for a temporal holdout — "
                   "skipping report)")
 
         # ── Fit FINAL models on ALL history ───────────────────
@@ -244,21 +233,7 @@ class TeamModel:
         self.scaler = StandardScaler().fit(X)
         Xs = self.scaler.transform(X)
 
-        self.rf_model = self._rf().fit(Xs, y_winner, sample_weight=sample_weights)
-        self.gb_model = self._gb().fit(Xs, y_winner, sample_weight=sample_weights)
-        self.lr_model = self._lr().fit(Xs, y_winner, sample_weight=sample_weights)
-
-        # Probability calibration — fit isotonic map on time-series OOF probs
-        # (base models retrained per fold on earlier games only => leak-free).
-        print("  Calibrating probabilities (time-series OOF)...")
-        X_np = X.to_numpy()
-        oof = self._oof_ensemble(X_np, y_winner, sample_weights)
-        m = ~np.isnan(oof)
-        self.calibrator = self._fit_calibrator(oof[m], y_winner[m])
-        raw_ll = log_loss(y_winner[m], np.clip(oof[m], 1e-6, 1 - 1e-6))
-        cal_ll = log_loss(y_winner[m],
-                          np.clip(self.calibrator.predict(oof[m]), 1e-6, 1 - 1e-6))
-        print(f"    OOF log-loss raw -> calibrated: {raw_ll:.4f} -> {cal_ll:.4f}")
+        self.winner_model = fit_winner(X, y_winner, sample_weight=sample_weights)
 
         # Poisson expected-goals models (predict lambda_home / lambda_away)
         self.home_score_model = self._pois().fit(Xs, y_home, sample_weight=sample_weights)
@@ -269,12 +244,11 @@ class TeamModel:
             subsample=0.8, min_samples_leaf=15, random_state=42
         ).fit(Xs, y_ot, sample_weight=sample_weights)
 
-        # Feature importance (from RF)
-        print("\n  Top 12 features (RF importance):")
-        imp = pd.Series(self.rf_model.feature_importances_,
-                        index=self.feature_names).sort_values(ascending=False)
-        for feat, val in imp.head(12).items():
-            print(f"    {feat:24} {val:.4f}")
+        # Winner-model weights (standardised logistic coefficients)
+        print("\n  Winner model coefficients (standardised; + favours home):")
+        coefs = self.winner_model.coefficients()
+        for feat, val in coefs.reindex(coefs.abs().sort_values(ascending=False).index).items():
+            print(f"    {feat:24} {val:+.4f}")
 
         self.trained_date   = datetime.now()
         self.training_games = len(X)
@@ -287,36 +261,18 @@ class TeamModel:
 
     def _report_holdout(self, X, y, sw, train_mask, test_mask, cutoff):
         """Fit on pre-cutoff games, evaluate on the held-out tail."""
-        scaler = StandardScaler().fit(X[train_mask])
-        Xtr = scaler.transform(X[train_mask])
-        Xte = scaler.transform(X[test_mask])
         ytr, yte = y[train_mask], y[test_mask]
-        swtr = sw[train_mask]
-
-        rf = self._rf().fit(Xtr, ytr, sample_weight=swtr)
-        gb = self._gb().fit(Xtr, ytr, sample_weight=swtr)
-        lr = self._lr().fit(Xtr, ytr, sample_weight=swtr)
-        p = (W_RF * rf.predict_proba(Xte)[:, 1]
-             + W_GB * gb.predict_proba(Xte)[:, 1]
-             + W_LR * lr.predict_proba(Xte)[:, 1])
+        wm = fit_winner(X[train_mask], ytr, sample_weight=sw[train_mask])
+        p = wm.predict_proba(X[test_mask])
         pred = (p >= 0.5).astype(int)
-
-        # Fit a calibrator on OOF probs from the PRE-cutoff data only, then
-        # apply it to the holdout so the calibrated metrics are honest.
-        Xtr_np = X.to_numpy()[train_mask]
-        oof = self._oof_ensemble(Xtr_np, ytr, swtr)
-        om = ~np.isnan(oof)
-        cal = self._fit_calibrator(oof[om], ytr[om])
-        p_cal = np.clip(cal.predict(p), 0.02, 0.98)
 
         acc        = accuracy_score(yte, pred)
         home_base  = yte.mean()
         elo_p      = X["elo_home_prob"].to_numpy()[test_mask]
         elo_acc    = accuracy_score(yte, (elo_p >= 0.5).astype(int))
         ll         = log_loss(yte, np.clip(p, 1e-6, 1 - 1e-6))
-        ll_cal     = log_loss(yte, p_cal)
+        ll_elo     = log_loss(yte, np.clip(elo_p, 1e-6, 1 - 1e-6))
         brier      = brier_score_loss(yte, np.clip(p, 1e-6, 1 - 1e-6))
-        brier_cal  = brier_score_loss(yte, p_cal)
 
         self.cv_accuracy = acc
         self.cv_mean     = acc
@@ -328,10 +284,16 @@ class TeamModel:
               f"n={int(test_mask.sum())}):")
         print(f"    Always-home baseline : {home_base:.1%}")
         print(f"    Elo-only baseline    : {elo_acc:.1%}")
-        print(f"    >> MODEL ensemble    : {acc:.1%}  "
+        print(f"    >> MODEL (v2 LR)     : {acc:.1%}  "
               f"({acc - home_base:+.1%} vs home, {acc - elo_acc:+.1%} vs Elo)")
-        print(f"    Log-loss  raw -> cal : {ll:.4f} -> {ll_cal:.4f}")
-        print(f"    Brier     raw -> cal : {brier:.4f} -> {brier_cal:.4f}")
+        print(f"    Log-loss model / Elo : {ll:.4f} / {ll_elo:.4f}")
+        print(f"    Brier                : {brier:.4f}")
+        conf = np.maximum(p, 1 - p)
+        correct = (pred == yte)
+        for name, lo, hi in (("<55%", 0, .55), ("55-65%", .55, .65), (">=65%", .65, 1.01)):
+            m = (conf >= lo) & (conf < hi)
+            if m.sum():
+                print(f"    {name:7} picks: {correct[m].mean():.1%}  (n={int(m.sum())})")
 
     def _report_score_holdout(self, X, y_home, y_away, sw, train_mask, test_mask):
         """Honest score MAE: fit Poisson goal models on pre-cutoff games only,
@@ -372,7 +334,7 @@ class TeamModel:
         Returns a dict (same keys as before). `home_proj_goals` /
         `away_proj_goals` are accepted for interface compat but unused.
         """
-        if self.rf_model is None:
+        if self.winner_model is None:
             self.load()
         self._ensure_live_state(con)
 
@@ -388,7 +350,7 @@ class TeamModel:
         X = pd.DataFrame([feats])[self.feature_names].fillna(0)
         Xs = self.scaler.transform(X)
 
-        home_win_prob = float(self._calibrated_proba(Xs)[0])
+        home_win_prob = float(np.clip(self.winner_model.predict_proba(X)[0], 0.02, 0.98))
         away_win_prob = 1.0 - home_win_prob
         winner_is_home = home_win_prob >= 0.5
         confidence     = home_win_prob if winner_is_home else away_win_prob
@@ -444,14 +406,12 @@ class TeamModel:
     # ── Save / Load ───────────────────────────────────────────
     def save(self, path=MODEL_FILE):
         data = {
-            "rf_model":          self.rf_model,
-            "gb_model":          self.gb_model,
-            "lr_model":          self.lr_model,
+            "model_version":     MODEL_VERSION,
+            "winner_model":      self.winner_model,
             "home_score_model":  self.home_score_model,
             "away_score_model":  self.away_score_model,
             "ot_model":          self.ot_model,
             "scaler":            self.scaler,
-            "calibrator":        self.calibrator,
             "feature_names":     self.feature_names,
             "trained_date":      self.trained_date,
             "training_games":    self.training_games,
@@ -468,14 +428,15 @@ class TeamModel:
     def load(self, path=MODEL_FILE):
         with open(path, "rb") as f:
             data = pickle.load(f)
-        self.rf_model         = data["rf_model"]
-        self.gb_model         = data["gb_model"]
-        self.lr_model         = data.get("lr_model")
+        if data.get("model_version", 1) < MODEL_VERSION or "winner_model" not in data:
+            raise FileNotFoundError(
+                f"{path} was saved by an older team model (v{data.get('model_version', 1)}); "
+                "its features no longer match. Retrain: python train_and_predict.py")
+        self.winner_model     = data["winner_model"]
         self.home_score_model = data["home_score_model"]
         self.away_score_model = data["away_score_model"]
         self.ot_model         = data["ot_model"]
         self.scaler           = data["scaler"]
-        self.calibrator       = data.get("calibrator")
         self.feature_names    = data["feature_names"]
         self.trained_date     = data["trained_date"]
         self.training_games   = data["training_games"]

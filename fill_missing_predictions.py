@@ -42,7 +42,7 @@ from sklearn.ensemble import GradientBoostingClassifier
 
 from db_features import get_connection
 from pit_features import load_games, build_feature_table
-from team_model import TeamModel, W_RF, W_GB, W_LR
+from team_model import TeamModel, fit_winner
 from pit_player_features import (
     load_player_games, prior_season_rates, build_opp_defense,
     compute_live_player_state, snapshot_player, _PlayerAcc,
@@ -162,9 +162,7 @@ def main():
             continue
         scaler = StandardScaler().fit(X_np[train])
         Xtr = scaler.transform(X_np[train])
-        rf = tm._rf().fit(Xtr, y_w[train], sample_weight=sw[train])
-        gb = tm._gb().fit(Xtr, y_w[train], sample_weight=sw[train])
-        lr = tm._lr().fit(Xtr, y_w[train], sample_weight=sw[train])
+        wm = fit_winner(X.iloc[train], y_w[train], sample_weight=sw[train])
         hm = tm._pois().fit(Xtr, y_h[train], sample_weight=sw[train])
         am = tm._pois().fit(Xtr, y_a[train], sample_weight=sw[train])
         otm = _ot_model().fit(Xtr, y_ot[train], sample_weight=sw[train])
@@ -174,8 +172,7 @@ def main():
             gid, hid, aid, ah, aa = int(gid), int(hid), int(aid), int(ah), int(aa)
             gi = gid_to_idx[gid]
             xte = scaler.transform(X_np[[gi]])
-            ph = float((W_RF*rf.predict_proba(xte)[:, 1] + W_GB*gb.predict_proba(xte)[:, 1]
-                        + W_LR*lr.predict_proba(xte)[:, 1])[0])
+            ph = float(np.clip(wm.predict_proba(X.iloc[[gi]])[0], 0.02, 0.98))
             home = ph >= 0.5
             lam_h = float(np.clip(hm.predict(xte)[0], 0.5, 9))
             lam_a = float(np.clip(am.predict(xte)[0], 0.5, 9))
