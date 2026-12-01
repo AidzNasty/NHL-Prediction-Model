@@ -197,6 +197,55 @@ def api_status():
         return jsonify({"error": str(e)}), 500
 
 
+CHECK_LABELS = {
+    "missing_game": "Games missing", "duplicate_game": "Duplicate games",
+    "null_score": "Blank scores", "wrong_score": "Wrong scores",
+    "wrong_winner": "Wrong winner", "ot_so_flag": "OT/shootout flags",
+    "missing_gamestats": "Box scores missing", "wrong_shots": "Shot counts",
+    "duplicate_gamestats": "Duplicate box scores", "missing_player_log": "Player logs missing",
+    "player_goals_mismatch": "Player goals ≠ score", "missing_goalie_stats": "Goalie stats missing",
+    "wrong_b2b": "Back-to-back flags",
+}
+STALE_HOURS = 36   # the audit runs nightly; older than this = it stopped running
+
+
+@app.get("/api/data-health")
+def api_data_health():
+    """Latest audit_data.py run for the current season, from DataQualityLog."""
+    try:
+        with _con_lock:
+            exists = get_con().execute(
+                "SELECT COUNT(*) FROM information_schema.tables "
+                "WHERE lower(table_name) = 'dataqualitylog'").fetchone()[0]
+        if not exists:
+            return jsonify({"status": "never_run"})
+        df = q(f"""
+            SELECT RunAt, CheckName, Found, Remaining, Applied FROM DataQualityLog
+            WHERE Season = '{SEASON}'
+              AND RunAt = (SELECT MAX(RunAt) FROM DataQualityLog WHERE Season = '{SEASON}')
+        """, ttl=120)
+        if df.empty:
+            return jsonify({"status": "never_run"})
+        run_at = pd.Timestamp(df["RunAt"].iloc[0])
+        age_h = (datetime.now() - run_at.to_pydatetime()).total_seconds() / 3600
+        remaining = int(df["Remaining"].sum())
+        found = int(df["Found"].sum())
+        applied = bool(df["Applied"].iloc[0])
+        issues = [{"check": r.CheckName, "label": CHECK_LABELS.get(r.CheckName, r.CheckName),
+                   "remaining": int(r.Remaining), "found": int(r.Found)}
+                  for r in df.itertuples() if r.Remaining > 0]
+        issues.sort(key=lambda x: -x["remaining"])
+        status = "stale" if age_h > STALE_HOURS else ("issues" if remaining else "clean")
+        return jsonify({
+            "status": status, "run_at": run_at.strftime("%Y-%m-%d %H:%M"),
+            "age_hours": round(age_h, 1), "remaining": remaining,
+            "fixed": (found - remaining) if applied else 0, "found": found,
+            "issues": issues,
+        })
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 500
+
+
 @app.post("/api/refresh")
 def api_refresh():
     """Drop the query cache so the next requests re-hit MotherDuck for fresh data."""

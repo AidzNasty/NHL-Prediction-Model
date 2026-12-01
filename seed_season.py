@@ -4,6 +4,9 @@ seed_season.py
 Loads a full season schedule (preseason + regular season) from the NHL API
 into the Games table, and fills in scores for games that have finished.
 
+Also records how a game ended: OvertimeFlag = went past regulation (OT or
+shootout), ShootoutFlag = decided by shootout (column added on first run).
+
 Safe to run repeatedly — existing games are matched on date/home/away/type,
 and only games still missing a score get updated.
 
@@ -18,6 +21,8 @@ import argparse
 import requests
 from dotenv import load_dotenv
 import duckdb
+
+from db_connection import ensure_columns
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 load_dotenv()
@@ -43,6 +48,7 @@ print("Connected!\n")
 
 teams     = con.execute("SELECT TeamID, Abbreviation FROM Teams").fetchall()
 by_abbrev = {r[1].upper(): r[0] for r in teams}
+ensure_columns(con, "Games", [("ShootoutFlag", "BOOLEAN")])
 
 # ── Fetch every club's schedule, dedupe by NHL game id ────────
 games = {}
@@ -82,10 +88,13 @@ for g in sorted(games.values(), key=lambda x: (x["gameDate"], x["id"])):
         home_score = g["homeTeam"].get("score")
         away_score = g["awayTeam"].get("score")
         winner_id  = home_id if home_score > away_score else away_id
-        ot_flag    = (g.get("gameOutcome") or {}).get("lastPeriodType") in ("OT", "SO")
+        last_pt    = (g.get("gameOutcome") or {}).get("lastPeriodType")
+        ot_flag    = last_pt in ("OT", "SO")
+        so_flag    = last_pt == "SO"
     else:
         home_score = away_score = winner_id = None
         ot_flag    = False
+        so_flag    = None
 
     existing = con.execute("""
         SELECT GameID, HomeScore FROM Games
@@ -95,9 +104,10 @@ for g in sorted(games.values(), key=lambda x: (x["gameDate"], x["id"])):
     if existing:
         if final and existing[1] is None:
             con.execute("""
-                UPDATE Games SET HomeScore = ?, AwayScore = ?, WinnerTeamID = ?, OvertimeFlag = ?
+                UPDATE Games SET HomeScore = ?, AwayScore = ?, WinnerTeamID = ?,
+                                 OvertimeFlag = ?, ShootoutFlag = ?
                 WHERE GameID = ?
-            """, [home_score, away_score, winner_id, ot_flag, existing[0]])
+            """, [home_score, away_score, winner_id, ot_flag, so_flag, existing[0]])
             updated += 1
         else:
             skipped += 1
@@ -107,10 +117,10 @@ for g in sorted(games.values(), key=lambda x: (x["gameDate"], x["id"])):
     con.execute("""
         INSERT INTO Games (
             GameID, HomeTeamID, AwayTeamID, GameDate, Season,
-            GameType, HomeScore, AwayScore, WinnerTeamID, OvertimeFlag
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            GameType, HomeScore, AwayScore, WinnerTeamID, OvertimeFlag, ShootoutFlag
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, [max_game_id, home_id, away_id, game_date, season,
-          game_type, home_score, away_score, winner_id, ot_flag])
+          game_type, home_score, away_score, winner_id, ot_flag, so_flag])
     inserted += 1
 
 summary = con.execute("""

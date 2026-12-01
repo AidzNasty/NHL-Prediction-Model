@@ -122,6 +122,50 @@ def has_actual_cols():
 
 HAS_ACTUALS = has_actual_cols()
 
+# Data health: latest audit_data.py run (DataQualityLog), current season
+HEALTH_LABELS = {
+    "missing_game": "Games missing", "duplicate_game": "Duplicate games",
+    "null_score": "Blank scores", "wrong_score": "Wrong scores",
+    "wrong_winner": "Wrong winner", "ot_so_flag": "OT/shootout flags",
+    "missing_gamestats": "Box scores missing", "wrong_shots": "Shot counts",
+    "duplicate_gamestats": "Duplicate box scores", "missing_player_log": "Player logs missing",
+    "player_goals_mismatch": "Player goals != score", "missing_goalie_stats": "Goalie stats missing",
+    "wrong_b2b": "Back-to-back flags",
+}
+
+@st.cache_data(ttl=120)
+def data_health(season="2026-27"):
+    """Returns (status, detail, issues_df). status: clean|issues|stale|never_run|error."""
+    try:
+        con = get_con()
+        exists = con.execute("SELECT COUNT(*) FROM information_schema.tables "
+                             "WHERE lower(table_name) = 'dataqualitylog'").fetchone()[0]
+        if not exists:
+            con.close()
+            return "never_run", "Run audit_data.py --apply --log", pd.DataFrame()
+        df = con.execute(f"""
+            SELECT RunAt, CheckName, Found, Remaining, Applied FROM DataQualityLog
+            WHERE Season = '{season}'
+              AND RunAt = (SELECT MAX(RunAt) FROM DataQualityLog WHERE Season = '{season}')
+        """).df()
+        con.close()
+    except Exception:
+        return "error", "Health check unavailable", pd.DataFrame()
+    if df.empty:
+        return "never_run", "Run audit_data.py --apply --log", pd.DataFrame()
+    run_at = pd.Timestamp(df["RunAt"].iloc[0])
+    age_h = (datetime.now() - run_at.to_pydatetime()).total_seconds() / 3600
+    remaining = int(df["Remaining"].sum())
+    fixed = int(df["Found"].sum()) - remaining if bool(df["Applied"].iloc[0]) else 0
+    when = f"checked {age_h:.0f}h ago" if age_h >= 1 else "checked <1h ago"
+    issues = df[df["Remaining"] > 0].assign(Check=lambda d: d["CheckName"].map(HEALTH_LABELS))
+    issues = issues[["Check", "Remaining"]].sort_values("Remaining", ascending=False)
+    if age_h > 36:
+        return "stale", f"Last check {age_h/24:.1f} days ago - nightly audit not running", issues
+    if remaining:
+        return "issues", f"{when.capitalize()} · {fixed} auto-fixed", issues
+    return "clean", f"{when.capitalize()} · {fixed} auto-fixed", issues
+
 @st.cache_data(ttl=300)
 def get_all_streaks():
     """Returns {TeamID: streak_int} for current season. +5=W5, -3=L3."""
@@ -517,11 +561,20 @@ elif page == "Model Accuracy":
         low_c,  low_t  = int(stats[7] or 0), int(stats[8] or 0)
 
         # Metrics
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Season Accuracy", f"{acc:.1f}%" if completed > 0 else "—")
         c2.metric("Correct / Completed", f"{correct} / {completed}")
         c3.metric("Holdout Accuracy", "57.8%")
         c4.metric("Total Predictions", total)
+        h_status, h_detail, h_issues = data_health()
+        h_value = {"clean": "Clean", "stale": "Stale", "never_run": "Not run",
+                   "error": "—"}.get(h_status, f"{int(h_issues['Remaining'].sum())} issues")
+        c5.metric("Data Health", h_value)
+        c5.caption(h_detail)
+        if h_status in ("issues", "stale") and not h_issues.empty:
+            with st.expander("Data issues remaining"):
+                st.dataframe(h_issues, hide_index=True, use_container_width=True)
+                st.caption("See logs/data_audit_latest.txt; duplicates need a manual fix.")
 
         st.divider()
 

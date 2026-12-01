@@ -187,6 +187,29 @@ function kpi(label, value, delta, cls = '') {
   return `<div class="kpi ${cls}"><div class="kpi-label">${esc(label)}</div>
     <div class="kpi-value" data-count>${esc(value)}</div>${delta ? `<div class="kpi-delta">${esc(delta)}</div>` : ''}</div>`;
 }
+// Data health (latest audit_data.py run, from DataQualityLog)
+function healthAge(h) {
+  if (h < 1) return 'under 1h ago';
+  if (h < 48) return `${Math.round(h)}h ago`;
+  return `${Math.round(h / 24)} days ago`;
+}
+function healthTile(h) {
+  if (!h || h.status === 'error') return kpi('Data Health', '—', 'Health check unavailable');
+  if (h.status === 'never_run') return kpi('Data Health', 'Not run', 'Run audit_data.py --apply --log', 'warn');
+  const when = `Checked ${healthAge(h.age_hours)}`;
+  const fixed = h.fixed ? ` · ${h.fixed} auto-fixed` : '';
+  if (h.status === 'stale') return kpi('Data Health', 'Stale', `Last check ${healthAge(h.age_hours)} — nightly audit not running`, 'warn');
+  if (h.status === 'issues') return kpi('Data Health', `${h.remaining} issue${h.remaining === 1 ? '' : 's'}`, when + fixed, 'bad');
+  return kpi('Data Health', 'Clean', when + fixed, 'good');
+}
+function healthIssues(h) {
+  if (!h || !h.issues || !h.issues.length) return '';
+  const rows = h.issues.map(i => `<div class="status-row"><span>${esc(i.label)}</span><code>${esc(i.remaining)}</code></div>`).join('');
+  return `<div class="section-title">DATA ISSUES REMAINING</div>
+    <div class="chart-box health-list">${rows}
+    <div class="kpi-delta">From the audit at ${esc(h.run_at)}. See logs/data_audit_latest.txt; duplicates need a manual fix.</div></div>`;
+}
+
 function pageHead(title, sub) {
   return `<div class="page-head"><div class="page-title">${esc(title)}</div>${sub ? `<div class="page-sub">${esc(sub)}</div>` : ''}</div>`;
 }
@@ -348,13 +371,15 @@ function renderProps() {
 async function pageAccuracy() {
   root.innerHTML = pageHead('MODEL ACCURACY') + spinner();
   try {
-    const d = await api('/api/accuracy');
+    const [d, health] = await Promise.all([api('/api/accuracy'), api('/api/data-health').catch(() => null)]);
     let html = pageHead('MODEL ACCURACY') + `<div class="kpi-row">
       ${kpi('Season Accuracy', d.completed ? d.accuracy + '%' : '—', null, d.accuracy >= 60 ? 'good' : d.accuracy >= 50 ? 'warn' : 'bad')}
       ${kpi('Correct / Completed', `${d.correct} / ${d.completed}`)}
       ${kpi('Holdout Accuracy', d.cv)}
       ${kpi('Total Predictions', d.total)}
+      ${healthTile(health)}
     </div>
+    ${healthIssues(health)}
     <div class="section-title">ACCURACY BY CONFIDENCE TIER</div>
     <div class="chart-box" style="height:320px"><canvas id="tierChart"></canvas></div>`;
     if (d.rolling.length) html += `<div class="section-title">ROLLING 10-GAME ACCURACY</div>
@@ -678,6 +703,13 @@ async function loadStatus() {
     document.getElementById('stAcc').textContent = s.season_accuracy || '—';
     document.getElementById('stTotal').textContent = s.total ?? '—';
     if (s.refreshed_at) document.getElementById('stUpdated').textContent = 'Data as of ' + s.refreshed_at;
+  } catch { /* ignore */ }
+  try {
+    const h = await api('/api/data-health');
+    const el = document.getElementById('stHealth');
+    const txt = { clean: '✓ Clean', issues: `${h.remaining} issues`, stale: 'Stale', never_run: 'Not run' }[h.status] || '—';
+    el.textContent = txt;
+    el.className = { clean: 'ok', issues: 'bad', stale: 'warn', never_run: 'warn' }[h.status] || '';
   } catch { /* ignore */ }
 }
 

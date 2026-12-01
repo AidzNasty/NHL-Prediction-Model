@@ -212,22 +212,33 @@ for season in ["2026-27", "2025-26", "2024-25"]:
         played.setdefault(away_id, []).append(date_str)
 
     b2b_count = 0
+    flags = []
+    from datetime import datetime, timedelta
     for game_id, game_date, home_id, away_id in games:
         date_str = str(game_date)[:10]
-        from datetime import datetime, timedelta
         game_dt   = datetime.strptime(date_str, "%Y-%m-%d")
         yesterday = (game_dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
         home_b2b = yesterday in played.get(home_id, [])
         away_b2b = yesterday in played.get(away_id, [])
-
+        flags.append((int(game_id), home_b2b, away_b2b))
         if home_b2b or away_b2b:
-            con.execute("""
-                UPDATE Games
-                SET HomeIsBackToBack = ?, AwayIsBackToBack = ?
-                WHERE GameID = ?
-            """, [home_b2b, away_b2b, game_id])
             b2b_count += 1
+
+    # One bulk UPDATE for the season. Writes FALSE as well as TRUE so a stale
+    # TRUE gets cleared; only rows whose flags actually change are touched.
+    if flags:
+        import pandas as pd
+        b2b_df = pd.DataFrame(flags, columns=["GameID", "HomeB2B", "AwayB2B"])
+        con.register("b2b_df", b2b_df)
+        con.execute("""
+            UPDATE Games SET HomeIsBackToBack = b.HomeB2B, AwayIsBackToBack = b.AwayB2B
+            FROM b2b_df b
+            WHERE Games.GameID = b.GameID
+              AND (Games.HomeIsBackToBack IS DISTINCT FROM b.HomeB2B
+                   OR Games.AwayIsBackToBack IS DISTINCT FROM b.AwayB2B)
+        """)
+        con.unregister("b2b_df")
 
     print(f"    {b2b_count} back-to-back games flagged")
 

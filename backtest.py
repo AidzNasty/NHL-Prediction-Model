@@ -22,7 +22,9 @@ Metrics: accuracy, log-loss, Brier score, and a monthly breakdown.
 
     python backtest.py
     python backtest.py --step 14      # retrain every 14 days (default 7)
-    python backtest.py --model gb     # gb | rf | logit  (default: ensemble)
+    python backtest.py --model ensemble   # old v1 RF/GB/LR blend, for comparison
+    python backtest.py --season 2026-27   # evaluate another season
+  Default model = production winner model (team_model.fit_winner).
 """
 
 import argparse
@@ -36,6 +38,7 @@ from sklearn.metrics import accuracy_score, log_loss, brier_score_loss
 
 from db_features import get_connection
 from pit_features import load_games, build_feature_table
+from team_model import fit_winner
 
 TEST_SEASON = "2025-26"
 
@@ -56,6 +59,8 @@ def make_model(kind):
 
 def fit_predict_proba(kind, X_tr, y_tr, X_te):
     """Fit scaler + model on train fold, return P(home win) for test fold."""
+    if kind == "prod":
+        return fit_winner(X_tr, y_tr).predict_proba(X_te)
     scaler = StandardScaler().fit(X_tr)
     Xtr = scaler.transform(X_tr)
     Xte = scaler.transform(X_te)
@@ -71,7 +76,7 @@ def fit_predict_proba(kind, X_tr, y_tr, X_te):
     return m.predict_proba(Xte)[:, 1]
 
 
-def walk_forward(X, meta, kind="ensemble", step_days=7, min_train=400):
+def walk_forward(X, meta, kind="prod", step_days=7, min_train=400):
     """
     Expanding-window walk-forward over the TEST_SEASON regular season.
     Returns a DataFrame of per-game predictions with truth + baselines.
@@ -160,28 +165,30 @@ def report(out, kind):
               f"{accuracy_score(ya, grp['elo_pred']):>6.1%} "
               f"{accuracy_score(ya, grp['pred_home']):>6.1%}")
 
-    # Accuracy by model confidence — is the model well-calibrated on picks?
-    print(f"\n  By model confidence (|p-0.5|):")
-    out["conf"] = (out["p_home"] - 0.5).abs()
+    # Accuracy by confidence tier — same tiers as the dashboard
+    out["conf"] = np.maximum(out["p_home"], 1 - out["p_home"])
     out["correct"] = (out["pred_home"] == out["y_home_win"]).astype(int)
-    bins = [(0.0, 0.05), (0.05, 0.10), (0.10, 0.20), (0.20, 0.50)]
-    print(f"    {'band':12} {'n':>4} {'acc':>6}")
-    for lo, hi in bins:
+    print(f"\n  By confidence tier (dashboard tiers):")
+    print(f"    {'tier':10} {'n':>5} {'share':>6} {'claimed':>8} {'actual':>7}")
+    for name, lo, hi in (("<55%", 0.0, 0.55), ("55-65%", 0.55, 0.65), (">=65%", 0.65, 1.01)):
         grp = out[(out["conf"] >= lo) & (out["conf"] < hi)]
         if len(grp):
-            print(f"    {f'{lo:.2f}-{hi:.2f}':12} {len(grp):>4} "
-                  f"{grp['correct'].mean():>6.1%}")
+            print(f"    {name:10} {len(grp):>5} {len(grp)/len(out):>6.0%} "
+                  f"{grp['conf'].mean():>8.1%} {grp['correct'].mean():>7.1%}")
     print("=" * 60)
 
 
 def main():
+    global TEST_SEASON
     ap = argparse.ArgumentParser()
     ap.add_argument("--step", type=int, default=7,
                     help="retrain cadence in days (default 7)")
-    ap.add_argument("--model", type=str, default="ensemble",
-                    choices=["ensemble", "rf", "gb", "logit"])
+    ap.add_argument("--model", type=str, default="prod",
+                    choices=["prod", "ensemble", "rf", "gb", "logit"])
+    ap.add_argument("--season", type=str, default=TEST_SEASON)
     ap.add_argument("--min-train", type=int, default=400)
     args = ap.parse_args()
+    TEST_SEASON = args.season
 
     print("Connecting to MotherDuck...")
     con = get_connection()
