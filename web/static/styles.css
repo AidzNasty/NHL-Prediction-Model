@@ -137,6 +137,13 @@ code, .mono { font-family: var(--mono); }
 .status-title { font-family: var(--display); font-weight: 600; letter-spacing: .5px; font-size: 16px; margin-bottom: 10px; }
 .status-row { display: flex; justify-content: space-between; align-items: center; padding: 3px 0; color: var(--muted); }
 .status-row code { color: var(--cyan); font-size: 12px; }
+.status-row code.ok   { color: var(--green); }
+.status-row code.warn { color: var(--yellow); }
+.status-row code.bad  { color: var(--red); }
+.health-list { padding: 14px 18px; max-width: 520px; }
+.health-list .status-row { padding: 6px 0; border-bottom: 1px solid var(--glass-brd, rgba(255,255,255,.06)); }
+.health-list .status-row code { color: var(--red); font-size: 13px; }
+.health-list .kpi-delta { margin-top: 10px; }
 .status-updated { font-size: 10px; color: var(--muted-2); text-align: center; margin-top: 8px; min-height: 12px; }
 
 .refresh-btn {
