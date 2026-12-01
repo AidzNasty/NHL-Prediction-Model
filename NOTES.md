@@ -169,6 +169,48 @@ v2 <55% 50.9% (31% of games) / 55-65% 55.2% / >=65% 69.9% (23% of games).
 
 ---
 
+## Data Quality Monitor (2026-12-01) — `audit_data.py`
+
+Compares MotherDuck with the NHL API and reports / repairs gaps. Report-only by
+default; `--apply` fixes then re-checks; `--log` writes `DataQualityLog`
+(RunAt, Season, CheckName, Found, Remaining, Applied). Exit code 1 = issues remain.
+Runs nightly in `pipeline_results.bat` (last 14 days) -> `logs\data_audit_latest.txt`.
+
+| Check | Auto-fix |
+|---|---|
+| missing_game / null_score / wrong_score / wrong_winner / ot_so_flag | Games insert/update from NHL API |
+| missing_gamestats / wrong_shots | GameStats insert (NHL boxscore totals) / Shots update |
+| wrong_b2b | bulk update |
+| missing_player_log | `scrape_playergamelog.py --season` |
+| player_goals_mismatch (unmatched players were skipped) | `scrape_playergamelog.py --game <id> --force --auto-add` |
+| missing_goalie_stats | `scrape_playergamelog.py --season --goalies-only` |
+| duplicate_game / duplicate_gamestats | report only (needs a human) |
+
+First run after merging (full history, then fix):
+    python audit_data.py                      # report all seasons
+    python audit_data.py --apply --log        # repair
+
+### [FIXED 2026-12-01] Nightly player game logs never ran
+- `pipeline_results.bat` / `pipeline_1am.bat` called `scrape_player_gamelogs.py --backfill`;
+  the script is `scrape_playergamelog.py` and has no `--backfill` flag -> step failed nightly.
+- `fix_pending_predictions.py` is also called by both pipelines but is not in the repo
+  (local-only?). Team predictions are resolved by `train_and_predict.py` step 2 anyway.
+
+### [FIXED 2026-12-01] Data correctness
+- `seed_season.py` never corrected a WRONG score (only NULL ones) -> the audit fixes these.
+- `update_calculated_fields.py` only ever wrote TRUE b2b flags, so a stale TRUE was never
+  cleared -> now writes TRUE/FALSE in one bulk UPDATE per season.
+
+### Schema additions (added automatically, idempotent)
+- `Games.ShootoutFlag` BOOLEAN — `OvertimeFlag` = went past regulation (OT or SO),
+  `ShootoutFlag` = decided by shootout. Set by `seed_season.py` and the audit.
+- `PlayerGameLog` goalie columns: IsGoalie, GoalieStarter, ShotsAgainst, Saves,
+  GoalsAgainst, EvenStrengthGoalsAgainst, PowerPlayGoalsAgainst,
+  ShorthandedGoalsAgainst, Decision. Filled by `scrape_playergamelog.py`;
+  backfill old games with `--goalies-only` (the audit does this).
+
+---
+
 ## Player Accuracy Notes
 - `PlayerPredictions` only has data from 2026-03-25 onwards (model newly generating these)
 - Scratched players (not in boxscore) are recorded as 0 goals/assists/points

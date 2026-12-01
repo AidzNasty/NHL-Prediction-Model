@@ -43,6 +43,25 @@ def get_connection() -> duckdb.DuckDBPyConnection:
         raise ConnectionError(f"[db_connection] Failed to connect to MotherDuck: {e}")
 
 
+def ensure_columns(con, table: str, cols) -> list:
+    """
+    Idempotent schema migration: add any of `cols` [(name, type), ...]
+    missing from `table` (same check-then-ALTER pattern used elsewhere in
+    the pipeline). Returns the list of columns added.
+    """
+    existing = {r[0].lower() for r in con.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE lower(table_name) = lower(?)", [table]).fetchall()}
+    added = []
+    for col, dtype in cols:
+        if col.lower() not in existing:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {dtype}")
+            added.append(col)
+    if added:
+        print(f"[db_connection] {table}: added columns {', '.join(added)}")
+    return added
+
+
 def run_ddl(ddl_path: str) -> None:
     """
     Utility function to run a .sql DDL file against MotherDuck.
