@@ -307,6 +307,15 @@ for i, (game_id, game_date, home_id, away_id) in enumerate(games):
                 print(f"  [WARN] No stats for {abbrev}")
                 continue
             try:
+                # Another run (e.g. a manual catch-up overlapping the scheduled
+                # pipeline) may have saved this team-game since we listed games.
+                if con.execute("SELECT 1 FROM GameStats WHERE GameID = ? AND TeamID = ?",
+                               (game_id, team_id)).fetchone():
+                    print(f"  {abbrev}: already saved by another run, skipped")
+                    continue
+                # Take the next StatID now, not from the start-of-run MAX, so
+                # overlapping runs can't hand out the same ID.
+                stat_id = con.execute("SELECT COALESCE(MAX(StatID), 0) + 1 FROM GameStats").fetchone()[0]
                 con.execute(
                     "INSERT INTO GameStats VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
