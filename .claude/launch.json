@@ -3,9 +3,26 @@
   "configurations": [
     {
       "name": "nhl-web",
-      "runtimeExecutable": "python3",
-      "runtimeArgs": ["web/server.py"],
+      "runtimeExecutable": "C:/Users/PC/anaconda3/python.exe",
+      "runtimeArgs": [
+        "web/server.py"
+      ],
       "port": 8000
+    },
+    {
+      "name": "nhl-streamlit",
+      "runtimeExecutable": "C:/Users/PC/anaconda3/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "streamlit",
+        "run",
+        "app.py",
+        "--server.port",
+        "8501",
+        "--server.headless",
+        "true"
+      ],
+      "port": 8501
     }
   ]
 }

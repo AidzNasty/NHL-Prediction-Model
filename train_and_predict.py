@@ -57,6 +57,11 @@ if not args.predict_only:
     print("-"*50)
     player_model.train(con)
     team_model.train(con, player_model=player_model)
+    # Record the holdout accuracy so both websites can show it (the .pkl isn't deployed)
+    con.execute("""CREATE TABLE IF NOT EXISTS ModelMetrics (
+        TrainedAt TIMESTAMP, HoldoutAccuracy DOUBLE, TrainingGames INTEGER)""")
+    con.execute("INSERT INTO ModelMetrics VALUES (?, ?, ?)",
+                [datetime.now(), float(team_model.cv_mean), int(team_model.training_games or 0)])
 else:
     print("\nLoading saved models...")
     try:

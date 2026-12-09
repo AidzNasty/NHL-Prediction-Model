@@ -13,7 +13,9 @@ Streamlit-style secrets are NOT used here — this is a standalone server.
 """
 
 import os
+import sys
 import math
+import pickle
 import time
 import threading
 from datetime import date, datetime
@@ -21,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
+import requests
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_from_directory
 
@@ -31,7 +34,12 @@ load_dotenv()  # also honour a .env in CWD
 TOKEN = os.getenv("MOTHERDUCK_TOKEN")
 DB = os.getenv("MOTHERDUCK_DB", "my_db")
 SEASON = "2026-27"
-PLAYOFF_SEASON = "2025-26"   # most recent playoffs; switch to SEASON once 2027 playoffs start
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+MODEL_FILE = os.path.join(ROOT_DIR, "nhl_team_model.pkl")
+sys.path.insert(0, ROOT_DIR)   # playoff_logic.py and the pickled model's team_model.py live there
+
+import playoff_logic as pl  # noqa: E402
+NHL_API = "https://api-web.nhle.com/v1"
 
 
 # Game dates are stored in Eastern time; the host server runs on UTC,
@@ -75,6 +83,44 @@ def q(sql, ttl=_CACHE_TTL):
     return df
 
 
+_api_cache = {}
+
+
+def nhl_api(path, ttl=600):
+    """GET an NHL web API path as JSON, cached for `ttl` seconds."""
+    now = time.time()
+    hit = _api_cache.get(path)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    r = requests.get(f"{NHL_API}/{path}", timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    _api_cache[path] = (now, data)
+    return data
+
+
+_holdout = {"mtime": None, "value": None}
+
+
+def holdout_accuracy():
+    """Temporal-holdout accuracy from the last team-model retrain, e.g. '57.8%'."""
+    try:
+        df = q("SELECT HoldoutAccuracy FROM ModelMetrics ORDER BY TrainedAt DESC LIMIT 1", ttl=600)
+        if not df.empty:
+            return f"{float(df.iloc[0, 0]) * 100:.1f}%"
+    except Exception:
+        pass   # table appears after the first retrain that writes it
+    try:
+        mtime = os.path.getmtime(MODEL_FILE)
+        if _holdout["mtime"] != mtime:
+            with open(MODEL_FILE, "rb") as f:
+                _holdout["value"] = f"{pickle.load(f)['cv_mean'] * 100:.1f}%"
+            _holdout["mtime"] = mtime
+        return _holdout["value"]
+    except Exception:
+        return None
+
+
 def has_actual_cols():
     try:
         with _con_lock:
@@ -90,7 +136,7 @@ def has_actual_cols():
 # ── JSON helpers ──────────────────────────────────────────────────────────
 def clean(v):
     """Make a value JSON-safe (NaN/NaT -> None, numpy -> python)."""
-    if v is None:
+    if v is None or v is pd.NA or v is pd.NaT:
         return None
     if isinstance(v, float) and math.isnan(v):
         return None
@@ -191,6 +237,7 @@ def api_status():
             "season_accuracy": acc,
             "total": int(row["total"] or 0),
             "completed": completed,
+            "holdout": holdout_accuracy(),
             "refreshed_at": datetime.fromtimestamp(_last_refresh).strftime("%H:%M:%S"),
         })
     except Exception as e:
@@ -251,6 +298,7 @@ def api_refresh():
     """Drop the query cache so the next requests re-hit MotherDuck for fresh data."""
     global _last_refresh, HAS_ACTUALS
     _cache.clear()
+    _api_cache.clear()
     HAS_ACTUALS = has_actual_cols()
     _last_refresh = time.time()
     return jsonify({"ok": True, "refreshed_at": datetime.fromtimestamp(_last_refresh).strftime("%H:%M:%S")})
@@ -275,9 +323,11 @@ def api_today():
             fallback = day != today
 
     streaks = get_all_streaks()
+    times = start_times(day)
     games = []
     for _, p in preds.iterrows():
         gid = int(p["GameID"])
+        start, venue = times.get((p["AwayAbbr"], p["HomeAbbr"]), (None, None))
         players = q(f"""
             SELECT
                 pl.FirstName || ' ' || pl.LastName AS Player,
@@ -296,6 +346,8 @@ def api_today():
         games.append({
             "game_id": gid,
             "home": str(p["HomeTeam"]), "away": str(p["AwayTeam"]),
+            "home_abbr": p["HomeAbbr"], "away_abbr": p["AwayAbbr"],
+            "start_utc": start, "venue": venue,
             "winner": str(p["PredictedWinner"]),
             "confidence": float(p["Confidence"]),
             "home_score": int(p["PredictedHomeScore"]),
@@ -318,7 +370,24 @@ def api_today():
                 for _, r in players.iterrows()
             ],
         })
+    games.sort(key=lambda g: g["start_utc"] or "~")
     return jsonify({"date": day, "fallback": fallback, "games": games})
+
+
+def start_times(day):
+    """{(away_abbr, home_abbr): (startTimeUTC, venue)} from the NHL schedule; {} if unreachable."""
+    try:
+        week = nhl_api(f"schedule/{day}")["gameWeek"]
+    except Exception:
+        return {}
+    out = {}
+    for d in week:
+        if d.get("date") != day:
+            continue
+        for g in d.get("games", []):
+            out[(g["awayTeam"]["abbrev"], g["homeTeam"]["abbrev"])] = (
+                g.get("startTimeUTC"), (g.get("venue") or {}).get("default"))
+    return out
 
 
 def _today_query(day):
@@ -326,6 +395,7 @@ def _today_query(day):
         SELECT
             p.GameID, p.HomeTeamID, p.AwayTeamID,
             ht.TeamName AS HomeTeam, awt.TeamName AS AwayTeam,
+            ht.Abbreviation AS HomeAbbr, awt.Abbreviation AS AwayAbbr,
             p.PredictedWinner,
             COALESCE(p.PredictedHomeScore, 0) AS PredictedHomeScore,
             COALESCE(p.PredictedAwayScore, 0) AS PredictedAwayScore,
@@ -407,9 +477,9 @@ def api_accuracy():
         return round(int(c or 0) / t * 100, 1) if t else 0.0
 
     tiers = [
-        {"tier": "High (≥65%)",    "acc": pct(r["high_c"], high_t), "n": high_t},
-        {"tier": "Medium (55–65%)", "acc": pct(r["med_c"], med_t),  "n": med_t},
-        {"tier": "Low (<55%)",      "acc": pct(r["low_c"], low_t),  "n": low_t},
+        {"tier": "Strong pick (65%+)", "acc": pct(r["high_c"], high_t), "n": high_t},
+        {"tier": "Lean (55–65%)",      "acc": pct(r["med_c"], med_t),  "n": med_t},
+        {"tier": "Toss-up (<55%)",     "acc": pct(r["low_c"], low_t),  "n": low_t},
     ]
 
     recent = q(f"""
@@ -446,7 +516,7 @@ def api_accuracy():
     return jsonify({
         "accuracy": pct(correct, completed),
         "correct": correct, "completed": completed, "total": total,
-        "cv": "57.8%",
+        "cv": holdout_accuracy() or "—",
         "tiers": tiers,
         "recent": records(recent),
         "rolling": rolling,
@@ -477,7 +547,7 @@ def api_team_stats():
             ROUND(ts.FF_Pct, 1)  AS "FF%",
             ROUND(ts.xGF_Pct, 1) AS "xGF%",
             ROUND(ts.HDCF_Pct, 1) AS "HDCF%",
-            ROUND(ts.PDO, 1) AS "PDO",
+            ROUND(CASE WHEN ts.PDO < 2 THEN ts.PDO * 100 ELSE ts.PDO END, 1) AS "PDO",  -- NHL API stores it as a ratio
             ROUND(ts.SV_Pct, 2) AS "SV%",
             ROUND(ts.SH_Pct, 1) AS "SH%",
             ROUND(gg.total_GF * 1.0 / NULLIF(gg.total_GP, 0), 2) AS "GF/G",
@@ -603,112 +673,28 @@ def api_streaks_players():
     return jsonify({"players": out, "teams": [r["TeamName"] for _, r in teams.iterrows()]})
 
 
-def series_win_prob(wins_a, wins_b, game_num, p_home, p_away):
-    if wins_a >= 4:
-        return 1.0
-    if wins_b >= 4:
-        return 0.0
-    a_at_home = game_num in (1, 2, 5, 7)
-    p = p_home if a_at_home else p_away
-    return (p * series_win_prob(wins_a + 1, wins_b, game_num + 1, p_home, p_away) +
-            (1 - p) * series_win_prob(wins_a, wins_b + 1, game_num + 1, p_home, p_away))
-
-
 @app.get("/api/playoffs")
 def api_playoffs():
-    playoff_df = q(f"""
-        SELECT g.GameID, g.GameDate,
-            t1.TeamName AS Away, t1.TeamID AS AwayID, t1.Abbreviation AS AwayAbbr,
-            t2.TeamName AS Home, t2.TeamID AS HomeID, t2.Abbreviation AS HomeAbbr,
-            g.AwayScore, g.HomeScore,
-            t3.TeamName AS Winner, t3.TeamID AS WinnerID, g.OvertimeFlag,
-            LEAST(t1.TeamID, t2.TeamID) AS T1ID, GREATEST(t1.TeamID, t2.TeamID) AS T2ID
-        FROM Games g
-        JOIN Teams t1 ON g.AwayTeamID = t1.TeamID
-        JOIN Teams t2 ON g.HomeTeamID = t2.TeamID
-        LEFT JOIN Teams t3 ON g.WinnerTeamID = t3.TeamID
-        WHERE g.GameType = 'Playoffs' AND g.Season = '{PLAYOFF_SEASON}'
-        ORDER BY g.GameDate
-    """, ttl=300)
-    strength_df = q(f"""
-        SELECT ts.TeamID, t.TeamName, t.Conference, t.Abbreviation,
-            ts.Point_Pct, ts.xGF_Pct, ts.GF, ts.GA, ts.GP
-        FROM TeamStandings ts JOIN Teams t ON ts.TeamID = t.TeamID
-        WHERE ts.Season = '{PLAYOFF_SEASON}'
-    """, ttl=300)
-
-    if playoff_df.empty:
-        return jsonify({"series": [], "east": [], "west": []})
-
-    strength = {}
-    for _, row in strength_df.iterrows():
-        strength[int(row["TeamID"])] = {
-            "name": row["TeamName"], "abbr": row["Abbreviation"],
-            "conf": row["Conference"],
-            "pt_pct": float(row["Point_Pct"] or 0.5),
-            "xgf_pct": float(row["xGF_Pct"] or 50) / 100,
-        }
-
-    series_map = {}
-    for _, game in playoff_df.iterrows():
-        key = (int(game["T1ID"]), int(game["T2ID"]))
-        series_map.setdefault(key, []).append(game)
-
-    series_list = []
-    for key, games in series_map.items():
-        gs = sorted(games, key=lambda g: g["GameDate"])
-        g1 = gs[0]
-        home_ice_id = int(g1["HomeID"]); away_seed_id = int(g1["AwayID"])
-        hi_wins = sum(1 for g in gs if pd.notna(g["WinnerID"]) and int(g["WinnerID"]) == home_ice_id)
-        opp_wins = sum(1 for g in gs if pd.notna(g["WinnerID"]) and int(g["WinnerID"]) == away_seed_id)
-        played = [g for g in gs if pd.notna(g["HomeScore"])]
-        next_game_num = len(played) + 1
-
-        hi_s = strength.get(home_ice_id, {"pt_pct": 0.5, "xgf_pct": 0.5})
-        opp_s = strength.get(away_seed_id, {"pt_pct": 0.5, "xgf_pct": 0.5})
-        HOME_ICE_BONUS = 0.04
-        adj = (hi_s["pt_pct"] - opp_s["pt_pct"]) * 0.25 + (hi_s["xgf_pct"] - opp_s["xgf_pct"]) * 0.15
-        adj = max(-0.20, min(0.20, adj))
-        p_home = min(0.82, max(0.18, 0.5 + adj + HOME_ICE_BONUS))
-        p_away = min(0.82, max(0.18, 0.5 + adj - HOME_ICE_BONUS))
-        wp = (series_win_prob(hi_wins, opp_wins, next_game_num, p_home, p_away)
-              if hi_wins < 4 and opp_wins < 4 else (1.0 if hi_wins == 4 else 0.0))
-
-        game_log = []
-        for i, g in enumerate(gs, 1):
-            if pd.notna(g["HomeScore"]):
-                ot = " (OT)" if g["OvertimeFlag"] else ""
-                game_log.append({"game": f"G{i}", "date": clean(g["GameDate"]),
-                                 "away": g["Away"], "home": g["Home"],
-                                 "score": f"{int(g['AwayScore'])}–{int(g['HomeScore'])}{ot}",
-                                 "winner": g["Winner"] or "—"})
-            else:
-                game_log.append({"game": f"G{i}", "date": clean(g["GameDate"]),
-                                 "away": g["Away"], "home": g["Home"],
-                                 "score": "—", "winner": "Pending"})
-
-        series_list.append({
-            "home_ice_id": home_ice_id, "home_ice_name": g1["Home"],
-            "opp_id": away_seed_id, "opp_name": g1["Away"],
-            "hi_wins": hi_wins, "opp_wins": opp_wins,
-            "win_prob_hi": round(wp, 4), "win_prob_opp": round(1 - wp, 4),
-            "series_over": hi_wins == 4 or opp_wins == 4,
-            "conf": strength.get(home_ice_id, {}).get("conf", "Unknown"),
-            "games": game_log,
-        })
-
-    series_list.sort(key=lambda s: (s["series_over"], -abs(s["win_prob_hi"] - 0.5)))
-
-    east, west = [], []
-    for s in series_list:
-        pred_winner = s["home_ice_name"] if s["win_prob_hi"] >= 0.5 else s["opp_name"]
-        pred_prob = max(s["win_prob_hi"], s["win_prob_opp"])
-        row = {"matchup": f"{s['home_ice_name']} vs {s['opp_name']}",
-               "winner": pred_winner, "confidence": f"{int(pred_prob*100)}% confident",
-               "series": f"{s['hi_wins']}–{s['opp_wins']}"}
-        (east if s["conf"] == "Eastern" else west).append(row)
-
-    return jsonify({"series": series_list, "east": east, "west": west})
+    """?season=2025-26 → that year's bracket and results.
+    ?season=2026-27 → the actual bracket once playoff games exist, otherwise the
+    playoff race from live NHL standings ("if the playoffs started today")."""
+    season = request.args.get("season", pl.DEFAULT_PLAYOFF_SEASON)
+    if season not in pl.PLAYOFF_SEASONS:
+        season = pl.DEFAULT_PLAYOFF_SEASON
+    out = {"season": season, "label": pl.PLAYOFF_SEASONS[season],
+           "seasons": [{"id": s, "label": l} for s, l in pl.PLAYOFF_SEASONS.items()],
+           "clinch_legend": pl.CLINCH_LEGEND}
+    rounds = pl.build_bracket(q(pl.playoff_games_sql(season)), pl.team_strength(q(pl.strength_sql(season))))
+    if rounds:
+        out.update(mode="bracket", rounds=rounds)
+    elif season == pl.RACE_SEASON:
+        try:
+            out.update(mode="race", **pl.build_race(nhl_api("standings/now", ttl=900)["standings"]))
+        except Exception as e:
+            return jsonify({**out, "mode": "error", "error": f"NHL standings unavailable: {e}"})
+    else:
+        out["mode"] = "none"
+    return jsonify(out)
 
 
 # ── Static frontend ───────────────────────────────────────────────────────

@@ -4,15 +4,20 @@ Run: streamlit run app.py
 """
 
 import os
+import html
+import pickle
 import duckdb
 import pandas as pd
 import numpy as np
+import requests
 import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
+
+import playoff_logic as pl
 
 load_dotenv()
 
@@ -56,6 +61,9 @@ st.markdown("""
 
 .stApp { background-color: var(--dark); color: var(--text); }
 
+section[data-testid="stSidebar"] label p { color: #E5E7EB !important; }
+div[data-testid="stCaptionContainer"] { color: #9CA3AF !important; }
+
 section[data-testid="stSidebar"] {
     background: linear-gradient(180deg, #0B1628 0%, #0A0E1A 100%);
     border-right: 1px solid var(--border);
@@ -89,8 +97,122 @@ div[data-testid="stDataFrame"] { background: #111827; border-radius: 8px; }
 /* Dropdown options list */
 [data-baseweb="menu"] * { color: #000000 !important; }
 [data-baseweb="popover"] * { color: #000000 !important; }
+
+/* ── Today: summary, slate, game cards ── */
+.today-summary { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; color:#9CA3AF; font-size:14px; margin:4px 0 12px; }
+.today-summary b { color:#F9FAFB; }
+.slate { width:100%; border-collapse:collapse; background:#111827; border:1px solid #1F2937; border-radius:12px; margin-bottom:22px; font-size:14px; }
+.slate th { text-align:left; font-size:11px; font-weight:500; text-transform:uppercase; letter-spacing:1px; color:#6B7280; padding:10px 12px; border:0; border-bottom:1px solid #1F2937; }
+.slate td { padding:10px 12px; border:0; border-bottom:1px solid #1F2937; white-space:nowrap; }
+.slate tr:last-child td { border-bottom:0; }
+.slate tbody tr:hover { background:rgba(0,180,216,0.08); }
+.slate a { color:#F9FAFB !important; text-decoration:none !important; }
+.slate .t { color:#9CA3AF; font-family:monospace; font-size:12.5px; }
+.slate .pk { font-family:'Bebas Neue',cursive; font-size:20px; letter-spacing:1px; }
+.slate .pk small { font-family:monospace; font-size:12px; color:#9CA3AF; }
+.dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; vertical-align:0; }
+.tier { font-size:11.5px; font-weight:600; padding:3px 9px; border-radius:999px; white-space:nowrap; }
+.tier.high { background:rgba(16,185,129,0.16); color:#6EE7B7; }
+.tier.med  { background:rgba(245,158,11,0.16); color:#FCD34D; }
+.tier.low  { background:rgba(156,163,175,0.14); color:#9CA3AF; }
+.gc-when { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; color:#9CA3AF; font-size:13px; }
+.gc-badge { font-size:11px; padding:3px 10px; border-radius:999px; border:1px solid rgba(245,158,11,0.4); color:#FCD34D; margin-left:6px; }
+.gc-teams { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:12px; margin:16px 0 12px; text-align:center; }
+.gc-team { padding:12px 8px; border-radius:10px; border:1px solid transparent; }
+.gc-team .sc { color:#F9FAFB; }
+.gc-team .nm { font-weight:600; font-size:15px; }
+.gc-team .meta { font-size:12px; color:#6B7280; }
+.gc-team .sc { font-family:'Bebas Neue',cursive; font-size:52px; line-height:1; }
+.gc-at { font-size:11px; text-transform:uppercase; letter-spacing:1px; color:#6B7280; line-height:1.5; }
+.w { color:#10B981; } .l { color:#EF4444; }
+.pick-line { font-size:15px; color:#9CA3AF; }
+.pick-line b { color:#F9FAFB; }
+.split { display:flex; height:10px; border-radius:999px; overflow:hidden; margin:8px 0 4px; background:#1F2937; }
+.split span + span { border-left:2px solid #0A0E1A; }
+.split-lbl { display:flex; justify-content:space-between; font-size:12px; color:#9CA3AF; }
+.edges-t { font-size:11px; text-transform:uppercase; letter-spacing:1px; color:#9CA3AF; margin:16px 0 2px; }
+.edge { display:flex; align-items:center; gap:10px; padding:8px 0; border-top:1px solid #1F2937; font-size:14px; }
+.edge .tx { flex:1; min-width:0; }
+.edge .dt { color:#6B7280; font-size:12.5px; }
+.etag { font-size:11.5px; font-weight:600; padding:2px 10px; border-radius:999px; white-space:nowrap; border:1px solid; }
+.etag.even { color:#9CA3AF; border-color:#374151; }
+.result { margin-top:12px; padding:10px 14px; border-radius:10px; font-size:13px; }
+.result.ok { background:rgba(16,185,129,0.1); border:1px solid rgba(16,185,129,0.4); color:#A7F3D0; }
+.result.bad { background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.4); color:#FECACA; }
+
+/* ── Playoffs ── */
+.champ { border:1px solid; border-radius:12px; padding:14px 18px; font-size:17px; margin-bottom:6px; }
+.sr-head { display:flex; justify-content:space-between; color:#9CA3AF; font-size:13px; margin-bottom:6px; }
+.sr { display:flex; align-items:center; gap:8px; padding:6px 0; font-size:15px; }
+.sr .nm { flex:1; font-weight:500; }
+.sr .od { font-family:monospace; font-size:12.5px; color:#9CA3AF; }
+.sr .wn { font-family:'Bebas Neue',cursive; font-size:28px; min-width:20px; text-align:right; }
+.sr.lost { opacity:.55; }
+.seed { font-family:monospace; font-size:11px; color:#6B7280; min-width:32px; }
+.race-x { display:grid; gap:6px; font-size:13.5px; color:#9CA3AF; background:#111827; border:1px solid #1F2937; border-radius:10px; padding:12px 16px; margin-bottom:8px; }
+.race-x b { color:#F9FAFB; }
+.clinch { display:inline-block; font-family:monospace; font-size:11px; font-weight:600; color:#00B4D8; border:1px solid rgba(0,180,216,0.5); border-radius:5px; padding:0 5px; margin-left:6px; }
+.sub-t { font-size:12px; text-transform:uppercase; letter-spacing:1.2px; color:#9CA3AF; margin:18px 0 8px; }
+.rt { width:100%; border-collapse:collapse; font-size:13px; background:#111827; border:1px solid #1F2937; border-radius:10px; overflow:hidden; }
+.rt th { text-align:left; color:#9CA3AF; font-size:11px; text-transform:uppercase; letter-spacing:.8px; padding:9px 10px; border-bottom:1px solid #374151; }
+.rt td { padding:8px 10px; border-bottom:1px solid #1F2937; white-space:nowrap; }
+.rt .n { text-align:right; font-family:monospace; }
+.rt tr.out td { color:#9CA3AF; }
+.rt tr.cut td { border-top:2px dashed #EF4444; }
+.rt-wrap { overflow-x:auto; }
+
+@media (max-width: 700px) {
+  .slate .cf { display:none; }
+  .slate td, .slate th { padding:9px 7px; }
+  .gc-team .sc { font-size:40px; }
+}
 </style>
 """, unsafe_allow_html=True)
+
+# -- Team colours + small HTML helpers for the cards ------------
+TEAM_COLORS = {
+    'Anaheim Ducks': ('#F47A38', '#B9975B'), 'Boston Bruins': ('#FCB514', '#111111'),
+    'Buffalo Sabres': ('#2F6FE0', '#FCB514'), 'Calgary Flames': ('#F0453E', '#F1BE48'),
+    'Carolina Hurricanes': ('#E1213A', '#7B99AC'), 'Chicago Blackhawks': ('#E51A38', '#FF671B'),
+    'Colorado Avalanche': ('#A23A57', '#4C90C4'), 'Columbus Blue Jackets': ('#2E5FA3', '#E1213A'),
+    'Dallas Stars': ('#1AA85A', '#8F8F8C'), 'Detroit Red Wings': ('#E23140', '#D8DBE0'),
+    'Edmonton Oilers': ('#FF580A', '#2F6FE0'), 'Florida Panthers': ('#E03A3E', '#B9975B'),
+    'Los Angeles Kings': ('#B0B7BC', '#E2E4E6'), 'Minnesota Wild': ('#1EA362', '#C8324A'),
+    'Montreal Canadiens': ('#E11B38', '#2F6FE0'), 'Montréal Canadiens': ('#E11B38', '#2F6FE0'),
+    'Nashville Predators': ('#FFB81C', '#2F6FE0'), 'New Jersey Devils': ('#E23140', '#D8DBE0'),
+    'New York Islanders': ('#F26722', '#2F6FE0'), 'New York Rangers': ('#2A6FE0', '#E1213A'),
+    'Ottawa Senators': ('#E1213A', '#C69214'), 'Philadelphia Flyers': ('#FA4616', '#D8DBE0'),
+    'Pittsburgh Penguins': ('#FCB514', '#D8DBE0'), 'San Jose Sharks': ('#10C4C4', '#E57200'),
+    'Seattle Kraken': ('#6BD3E0', '#99D9D9'), 'St. Louis Blues': ('#3A78E0', '#FCB514'),
+    'St Louis Blues': ('#3A78E0', '#FCB514'), 'Tampa Bay Lightning': ('#3A78E0', '#D8DBE0'),
+    'Toronto Maple Leafs': ('#2C7FE0', '#D8DBE0'), 'Vancouver Canucks': ('#2F7FE0', '#10A85A'),
+    'Vegas Golden Knights': ('#D4AF57', '#8C9196'), 'Washington Capitals': ('#E1213A', '#2F6FE0'),
+    'Winnipeg Jets': ('#2A6FE0', '#8C9196'), 'Utah Hockey Club': ('#6CACE4', '#8C9196'),
+    'Utah Mammoth': ('#6CACE4', '#8C9196'), 'Arizona Coyotes': ('#8C2633', '#DDCBA4'),
+}
+
+def team_color(name):
+    return TEAM_COLORS.get(name, ('#00B4D8', '#3B82F6'))[0]
+
+def match_colors(a, b):
+    """Colours for two teams side by side; if the primaries clash (DET/NJD reds)
+    the second team switches to its secondary colour."""
+    ca = team_color(a)
+    pb, sb = TEAM_COLORS.get(b, ('#3B82F6', '#00B4D8'))
+    rgb = lambda h: [int(h[i:i + 2], 16) for i in (1, 3, 5)]
+    dist = sum((x - y) ** 2 for x, y in zip(rgb(ca), rgb(pb))) ** 0.5
+    return ca, (sb if dist < 90 else pb)
+
+esc = lambda s: html.escape(str(s if s is not None else ""))
+dot = lambda color: f"<span class='dot' style='background:{color}'></span>"
+
+def conf_tier(c):
+    """Plain-language confidence tiers (same cut-offs as Model Accuracy)."""
+    return ("Strong pick", "high") if c >= 65 else ("Lean", "med") if c >= 55 else ("Toss-up", "low")
+
+def show_html(markup):
+    # st.markdown treats indented lines as code blocks, so strip indentation first
+    st.markdown("\n".join(line.strip() for line in markup.splitlines()), unsafe_allow_html=True)
 
 # -- DB Connection ---------------------------------------------
 def get_con():
@@ -211,6 +333,53 @@ def fmt_streak(n):
         return f"L{abs(n)}"
     return "—"
 
+@st.cache_data(ttl=600)
+def holdout_accuracy():
+    """Holdout accuracy (%) from the last retrain: ModelMetrics table, else the local .pkl."""
+    try:
+        con = get_con()
+        row = con.execute("SELECT HoldoutAccuracy FROM ModelMetrics ORDER BY TrainedAt DESC LIMIT 1").fetchone()
+        con.close()
+        if row:
+            return float(row[0]) * 100
+    except Exception:
+        pass   # table appears after the first retrain that writes it
+    try:
+        with open("nhl_team_model.pkl", "rb") as f:
+            return float(pickle.load(f)["cv_mean"]) * 100
+    except Exception:
+        return None
+
+def holdout_str():
+    h = holdout_accuracy()
+    return f"{h:.1f}%" if h is not None else "—"
+
+@st.cache_data(ttl=600)
+def start_times(day):
+    """{(away_abbr, home_abbr): (startTimeUTC, venue)} from the NHL schedule; {} if unreachable."""
+    try:
+        week = requests.get(f"https://api-web.nhle.com/v1/schedule/{day}", timeout=15).json()["gameWeek"]
+    except Exception:
+        return {}
+    out = {}
+    for d in week:
+        if d.get("date") != str(day):
+            continue
+        for g in d.get("games", []):
+            out[(g["awayTeam"]["abbrev"], g["homeTeam"]["abbrev"])] = (
+                g.get("startTimeUTC"), (g.get("venue") or {}).get("default"))
+    return out
+
+def puck_drop(utc):
+    if not utc:
+        return "TBD"
+    t = datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York"))
+    return t.strftime("%I:%M %p").lstrip("0") + " ET"
+
+@st.cache_data(ttl=900)
+def playoff_race():
+    return pl.build_race(pl.fetch_standings())
+
 # -- Sidebar ---------------------------------------------------
 with st.sidebar:
     st.markdown("# 🏒 NHL PREDICTIONS")
@@ -218,7 +387,9 @@ with st.sidebar:
 
     page = st.radio(
         "Navigate",
-        ["Today's Games", "Playoffs", "Player Props", "Model Accuracy", "Team Stats", "Hot & Cold Streaks", "Stats Guide"],
+        ["Today's Games", "Player Props", "Playoffs", "Team Stats", "Hot & Cold Streaks", "Model Accuracy", "Stats Guide"],
+        captions=["Tonight's picks", "Goal and point chances", "Bracket and playoff race", "Season stats",
+                  "Last 10 games", "How often the model is right", "What each stat means"],
         label_visibility="collapsed"
     )
 
@@ -247,7 +418,7 @@ with st.sidebar:
         st.markdown("*Model info unavailable*")
 
     st.markdown("---")
-    st.caption("Data: NHL API, Hockey Reference\nModel: point-in-time team + player models\nHoldout accuracy: 57.8%")
+    st.caption(f"Data: NHL API, Natural Stat Trick, Hockey Reference\nModel: point-in-time team + player models\nHoldout accuracy: {holdout_str()}")
 
 # ═══════════════════════════════════════════════════════════════
 # PAGE 1 — TODAY'S GAMES
@@ -264,6 +435,8 @@ if page == "Today's Games":
             p.HomeTeamID, p.AwayTeamID,
             ht.TeamName  AS HomeTeam,
             awt.TeamName AS AwayTeam,
+            ht.Abbreviation  AS HomeAbbr,
+            awt.Abbreviation AS AwayAbbr,
             p.PredictedWinner,
             COALESCE(p.PredictedHomeScore, 0) AS PredictedHomeScore,
             COALESCE(p.PredictedAwayScore, 0) AS PredictedAwayScore,
@@ -272,8 +445,6 @@ if page == "Today's Games":
             COALESCE(p.HomeIceDifferential, 0)  AS HomeIce,
             COALESCE(p.xGFDifferential, 0)       AS xGFDiff,
             COALESCE(p.GSAXDifferential, 0)      AS GSAXDiff,
-            COALESCE(p.HomeProjectedGoals, 0)    AS HomeProj,
-            COALESCE(p.AwayProjectedGoals, 0)    AS AwayProj,
             COALESCE(p.HomeIsBackToBack, FALSE)  AS HomB2B,
             COALESCE(p.AwayIsBackToBack, FALSE)  AS AwayB2B,
             p.ActualWinner,
@@ -291,105 +462,111 @@ if page == "Today's Games":
     if preds.empty:
         st.info("No predictions for today. Run `train_and_predict.py` to generate.")
     else:
-        st.markdown(f"**{len(preds)} games predicted today**")
-        st.divider()
+        times = start_times(str(today))
+        preds["StartUTC"] = [times.get((a, h), (None, None))[0] for a, h in zip(preds["AwayAbbr"], preds["HomeAbbr"])]
+        preds["Venue"] = [times.get((a, h), (None, None))[1] for a, h in zip(preds["AwayAbbr"], preds["HomeAbbr"])]
+        preds = preds.sort_values("StartUTC", na_position="last")
+
+        # Summary line + season record
+        rec = q("""
+            SELECT SUM(CASE WHEN ActualWinner IS NOT NULL THEN 1 ELSE 0 END) AS completed,
+                   SUM(CASE WHEN MLCorrect = 1 THEN 1 ELSE 0 END) AS correct
+            FROM Predictions WHERE Season = '2026-27'
+        """)
+        n = len(preds)
+        rec_txt = ""
+        if not rec.empty and rec.iloc[0]["completed"]:
+            done, right = int(rec.iloc[0]["completed"]), int(rec.iloc[0]["correct"] or 0)
+            rec_txt = f"<span>Model this season: <b>{right / done * 100:.1f}%</b> correct ({right}–{done - right})</span>"
+        show_html(f"<div class='today-summary'><span><b>{n}</b> game{'s' if n != 1 else ''} on the slate</span>{rec_txt}</div>")
+
+        # Slate: one row per game, click to jump to its card
+        abbr = lambda p, team: p["HomeAbbr"] if team == p["HomeTeam"] else p["AwayAbbr"]
+        rows = ["<table class='slate'><thead><tr><th>Puck drop</th><th>Matchup</th><th>Pick</th><th class='cf'>Win chance</th></tr></thead><tbody>"]
+        for _, p in preds.iterrows():
+            conf = float(p["Confidence"])
+            tier, tcls = conf_tier(conf)
+            done = ""
+            if p["ActualWinner"] is not None and str(p["ActualWinner"]) not in ("nan", "None", ""):
+                done = " ✅" if str(p["ActualWinner"]) == str(p["PredictedWinner"]) else " ❌"
+            rows.append(
+                f"<tr><td class='t'>{esc(puck_drop(p['StartUTC']))}</td>"
+                f"<td><a href='#g{int(p['GameID'])}' target='_self'>{dot(team_color(p['AwayTeam']))}{esc(p['AwayAbbr'])} "
+                f"<span style='color:#6B7280'>@</span> {dot(team_color(p['HomeTeam']))}{esc(p['HomeAbbr'])}</a></td>"
+                f"<td class='pk'>{esc(abbr(p, p['PredictedWinner']))} <small>{conf:.0f}%</small></td>"
+                f"<td class='cf'><span class='tier {tcls}'>{tier}</span>{done}</td></tr>")
+        rows.append("</tbody></table>")
+        show_html("".join(rows))
 
         for _, pred in preds.iterrows():
-            home    = str(pred["HomeTeam"])
-            away    = str(pred["AwayTeam"])
-            winner  = str(pred["PredictedWinner"])
-            conf    = float(pred["Confidence"])
-            h_score = int(pred["PredictedHomeScore"])
-            a_score = int(pred["PredictedAwayScore"])
-            is_ot   = bool(pred["PredictedOT"])
-            homeice = float(pred["HomeIce"])
-            xgf     = float(pred["xGFDiff"])
-            gsax    = float(pred["GSAXDiff"])
-            home_b2b= bool(pred["HomB2B"])
-            away_b2b= bool(pred["AwayB2B"])
-            home_proj= float(pred["HomeProj"])
-            away_proj= float(pred["AwayProj"])
-            game_id  = int(pred["GameID"])
-            home_id  = int(pred["HomeTeamID"])
-            away_id  = int(pred["AwayTeamID"])
-            home_strk= fmt_streak(streaks.get(home_id, 0))
-            away_strk= fmt_streak(streaks.get(away_id, 0))
+            home, away = str(pred["HomeTeam"]), str(pred["AwayTeam"])
+            winner = str(pred["PredictedWinner"])
+            conf = float(pred["Confidence"])
+            game_id = int(pred["GameID"])
+            home_b2b, away_b2b = bool(pred["HomB2B"]), bool(pred["AwayB2B"])
+            hc, ac = match_colors(home, away)
+            home_p = conf if winner == home else 100 - conf
+            tier, tcls = conf_tier(conf)
 
-            # Card container
+            # "What's behind the pick" — the model's stored diagnostics in plain language:
+            # xGFDiff = goal-diff-per-game edge, GSAXDiff = Elo edge / 100,
+            # HomeIce = (home W% at home - away W% on the road) x 6
+            def side(v, even):
+                return None if abs(v) < even else (home if v > 0 else away)
+            xgf, elo, hi = float(pred["xGFDiff"]), float(pred["GSAXDiff"]), float(pred["HomeIce"])
+            edges = [("📈", "Better goal differential this season", f"{abs(xgf):+.2f} goals per game", side(xgf, 0.15)),
+                     ("⚖️", "Stronger overall team rating", f"Elo edge {abs(elo) * 100:.0f}", side(elo, 0.1))]
+            if home_b2b != away_b2b:
+                tired = home if home_b2b else away
+                edges.append(("🔋", f"{tired} played last night", "second game of a back-to-back",
+                              away if tired == home else home))
+            edges.append(("🏠", "Home and road records", f"{home} at home vs {away} on the road", side(hi, 0.3)))
+            edge_html = "".join(
+                f"<div class='edge'><span>{ic}</span><span class='tx'>{esc(t)} <span class='dt'>· {esc(d)}</span></span>"
+                + (f"<span class='etag' style='color:{hc if team == home else ac};border-color:{hc if team == home else ac}'>{esc(abbr(pred, team))} edge</span>"
+                   if team else "<span class='etag even'>Even</span>") + "</div>"
+                for ic, t, d, team in edges)
+
+            badges = "".join(f"<span class='gc-badge'>{esc(t)} on back-to-back</span>"
+                             for t, b in ((pred["HomeAbbr"], home_b2b), (pred["AwayAbbr"], away_b2b)) if b)
+            if bool(pred["PredictedOT"]):
+                badges += "<span class='gc-badge' style='color:#9CA3AF;border-color:#374151'>⏱ OT likely</span>"
+
+            def team_block(name, score, color, where, strk):
+                pick = name == winner
+                s_cls = "w" if strk.startswith("W") else "l" if strk.startswith("L") else ""
+                box = f"border-color:{color};background:{color}1F" if pick else ""
+                return (f"<div class='gc-team' style='{box}'>"
+                        f"<div class='nm'>{esc(name)}{f' <span style=color:{color}>✓</span>' if pick else ''}</div>"
+                        f"<div class='meta'>{where} · <span class='{s_cls}'>{esc(strk)}</span> streak</div>"
+                        f"<div class='sc' style='{f'color:{color}' if pick else ''}'>{score}</div></div>")
+
+            result = ""
+            actual_w = pred["ActualWinner"]
+            if actual_w is not None and str(actual_w) not in ("nan", "None", ""):
+                ok = str(actual_w) == winner
+                result = (f"<div class='result {'ok' if ok else 'bad'}'>{'✅ Correct' if ok else '❌ Missed'} · "
+                          f"Final: {esc(away)} {int(pred['ActualAwayScore'] or 0)} — "
+                          f"{int(pred['ActualHomeScore'] or 0)} {esc(home)}</div>")
+
+            venue = f" · {esc(pred['Venue'])}" if pred["Venue"] else ""
             with st.container(border=True):
-                # Header row
-                col_title, col_conf = st.columns([3, 1])
-                with col_title:
-                    st.markdown(f"### {away} @ {home}")
-                    badges = []
-                    if home_b2b:
-                        badges.append(f"🟠 **{home} on B2B**")
-                    if away_b2b:
-                        badges.append(f"🟠 **{away} on B2B**")
-                    badges.append(f"`{home}` streak: **{home_strk}** &nbsp;|&nbsp; `{away}` streak: **{away_strk}**")
-                    st.markdown("  \n".join(badges), unsafe_allow_html=True)
+                show_html(f"""
+                <div id="g{game_id}"></div>
+                <div class='gc-when'><span>🕖 {esc(puck_drop(pred['StartUTC']))}{venue}</span><span>{badges}</span></div>
+                <div class='gc-teams'>
+                {team_block(away, int(pred['PredictedAwayScore']), ac, 'Away', fmt_streak(streaks.get(int(pred['AwayTeamID']), 0)))}
+                <div class='gc-at'>predicted<br>score</div>
+                {team_block(home, int(pred['PredictedHomeScore']), hc, 'Home', fmt_streak(streaks.get(int(pred['HomeTeamID']), 0)))}
+                </div>
+                <div class='pick-line'><b>Pick: {esc(winner)}</b> — wins about {round(conf / 10)} times in 10 <span class='tier {tcls}'>{tier}</span></div>
+                <div class='split'><span style='width:{100 - home_p:.0f}%;background:{ac}'></span><span style='width:{home_p:.0f}%;background:{hc}'></span></div>
+                <div class='split-lbl'><span>{esc(pred['AwayAbbr'])} {100 - home_p:.0f}%</span><span>{esc(pred['HomeAbbr'])} {home_p:.0f}%</span></div>
+                <div class='edges-t'>What's behind the pick</div>{edge_html}
+                {result}
+                """)
 
-                with col_conf:
-                    conf_color = "🟢" if conf >= 65 else "🟡" if conf >= 55 else "🔴"
-                    st.metric("Confidence", f"{conf:.1f}%")
-                    if is_ot:
-                        st.caption("⏱ OT likely")
-
-                st.divider()
-
-                # Score prediction
-                col_away, col_vs, col_home = st.columns([2, 1, 2])
-                with col_away:
-                    away_color = "normal" if winner == away else "off"
-                    st.metric(
-                        away,
-                        a_score,
-                        delta=f"{away_proj:.1f} proj goals",
-                        delta_color="off"
-                    )
-                    if winner == away:
-                        st.markdown("🏆 **PREDICTED WINNER**")
-
-                with col_vs:
-                    st.markdown(
-                        "<div style='text-align:center; padding-top:20px; color:#6B7280; font-size:1.5rem;'>@</div>",
-                        unsafe_allow_html=True
-                    )
-
-                with col_home:
-                    st.metric(
-                        home,
-                        h_score,
-                        delta=f"{home_proj:.1f} proj goals",
-                        delta_color="off"
-                    )
-                    if winner == home:
-                        st.markdown("🏆 **PREDICTED WINNER**")
-
-                st.divider()
-
-                # Analytics row
-                c1, c2, c3 = st.columns(3)
-                with c1:
-                    color = "normal" if homeice > 0 else "inverse"
-                    st.metric("HomeIce Diff", f"{homeice:+.2f}", delta_color=color)
-                with c2:
-                    color = "normal" if xgf > 0 else "inverse"
-                    st.metric("Goal Diff / GP", f"{xgf:+.2f}", delta_color=color)
-                with c3:
-                    color = "normal" if gsax > 0 else "inverse"
-                    st.metric("Elo Edge", f"{gsax*100:+.0f}", delta_color=color)
-
-                # Actual result if completed
-                actual_w = pred["ActualWinner"]
-                if actual_w and str(actual_w) not in ("nan", "None", ""):
-                    ah = int(pred["ActualHomeScore"] or 0)
-                    aa = int(pred["ActualAwayScore"] or 0)
-                    correct = str(actual_w) == winner
-                    icon = "✅ CORRECT" if correct else "❌ WRONG"
-                    st.success(f"**Result:** {away} {aa} — {ah} {home} | Predicted: {winner} | {icon}")
-
-                # Player predictions
+                # Player predictions (collapsed)
                 player_df = q(f"""
                     SELECT
                         pl.FirstName || ' ' || pl.LastName AS Player,
@@ -405,36 +582,17 @@ if page == "Today's Games":
                     ORDER BY pp.PointProbability DESC
                     LIMIT 12
                 """)
-
                 if not player_df.empty:
-                    st.markdown("**Top Player Projections**")
-                    col_h, col_a = st.columns(2)
-
-                    with col_h:
-                        st.caption(f"🏠 {home}")
-                        home_players = player_df[player_df["IsHome"] == True].head(6)
-                        for _, p in home_players.iterrows():
-                            g = float(p["G"] or 0)
-                            a = float(p["A"] or 0)
-                            pt= float(p["P"] or 0)
-                            st.markdown(
-                                f"**{p['Player']}** `{p['Pos']}`  "
-                                f"🔴 G:{g:.0%}  🔵 A:{a:.0%}  🟢 P:{pt:.0%}"
-                            )
-
-                    with col_a:
-                        st.caption(f"✈ {away}")
-                        away_players = player_df[player_df["IsHome"] == False].head(6)
-                        for _, p in away_players.iterrows():
-                            g = float(p["G"] or 0)
-                            a = float(p["A"] or 0)
-                            pt= float(p["P"] or 0)
-                            st.markdown(
-                                f"**{p['Player']}** `{p['Pos']}`  "
-                                f"🔴 G:{g:.0%}  🔵 A:{a:.0%}  🟢 P:{pt:.0%}"
-                            )
-
-            st.markdown("")
+                    with st.expander(f"Show player projections ({len(player_df)})"):
+                        col_a, col_h = st.columns(2)
+                        for col, label, is_home in ((col_a, f"✈ {away}", False), (col_h, f"🏠 {home}", True)):
+                            with col:
+                                st.caption(label)
+                                for _, p in player_df[player_df["IsHome"] == is_home].head(6).iterrows():
+                                    st.markdown(
+                                        f"**{p['Player']}** `{p['Pos']}`  "
+                                        f"🔴 G:{float(p['G'] or 0):.0%}  🔵 A:{float(p['A'] or 0):.0%}  🟢 P:{float(p['P'] or 0):.0%}"
+                                    )
 
 # ═══════════════════════════════════════════════════════════════
 # PAGE 2 — PLAYER PROPS
@@ -468,6 +626,7 @@ elif page == "Player Props":
         st.info("No player projections for today.")
     else:
         # Filters
+        name_f = st.text_input("Player", placeholder="Search a player")
         col1, col2, col3 = st.columns(3)
         with col1:
             teams = ["All Teams"] + sorted(players["Team"].unique().tolist())
@@ -484,6 +643,8 @@ elif page == "Player Props":
         if pos_f != "All Positions":
             df = df[df["Pos"] == pos_f]
         df = df[df["Point_Prob"] >= min_p / 100]
+        if name_f.strip():
+            df = df[df["Player"].str.contains(name_f.strip(), case=False, regex=False)]
 
         st.markdown(f"**{len(df)} players** matching filters")
         st.divider()
@@ -560,30 +721,26 @@ elif page == "Model Accuracy":
         med_c,  med_t  = int(stats[5] or 0), int(stats[6] or 0)
         low_c,  low_t  = int(stats[7] or 0), int(stats[8] or 0)
 
+        holdout = holdout_accuracy()
+
         # Metrics
-        c1, c2, c3, c4, c5 = st.columns(5)
+        c1, c2, c3 = st.columns(3)
         c1.metric("Season Accuracy", f"{acc:.1f}%" if completed > 0 else "—")
-        c2.metric("Correct / Completed", f"{correct} / {completed}")
-        c3.metric("Holdout Accuracy", "57.8%")
-        c4.metric("Total Predictions", total)
-        h_status, h_detail, h_issues = data_health()
-        h_value = {"clean": "Clean", "stale": "Stale", "never_run": "Not run",
-                   "error": "—"}.get(h_status, f"{int(h_issues['Remaining'].sum())} issues")
-        c5.metric("Data Health", h_value)
-        c5.caption(h_detail)
-        if h_status in ("issues", "stale") and not h_issues.empty:
-            with st.expander("Data issues remaining"):
-                st.dataframe(h_issues, hide_index=True, use_container_width=True)
-                st.caption("See logs/data_audit_latest.txt; duplicates need a manual fix.")
+        c1.caption(f"{correct} right, {completed - correct} wrong")
+        c2.metric("Holdout Accuracy", holdout_str())
+        c2.caption("Tested on games the model never trained on")
+        c3.metric("Total Predictions", total)
+        c3.caption(f"{total - completed} still to be played")
 
         st.divider()
 
         # Accuracy by tier
-        st.markdown("### ACCURACY BY CONFIDENCE TIER")
+        st.markdown("### DOES CONFIDENCE MEAN ANYTHING?")
+        st.caption("If the model is calibrated, strong picks should win more often than toss-ups.")
         tiers = [
-            {"Tier": "High (>=65%)",    "Acc": high_c/high_t*100 if high_t > 0 else 0, "N": high_t},
-            {"Tier": "Medium (55-65%)", "Acc": med_c/med_t*100  if med_t  > 0 else 0, "N": med_t},
-            {"Tier": "Low (<55%)",      "Acc": low_c/low_t*100  if low_t  > 0 else 0, "N": low_t},
+            {"Tier": "Strong pick (65%+)", "Acc": high_c/high_t*100 if high_t > 0 else 0, "N": high_t},
+            {"Tier": "Lean (55-65%)",      "Acc": med_c/med_t*100  if med_t  > 0 else 0, "N": med_t},
+            {"Tier": "Toss-up (<55%)",     "Acc": low_c/low_t*100  if low_t  > 0 else 0, "N": low_t},
         ]
         tier_df = pd.DataFrame(tiers)
         fig2 = px.bar(
@@ -597,7 +754,8 @@ elif page == "Model Accuracy":
             range_color=[45, 75],
         )
         fig2.add_hline(y=50, line_dash="dot",  line_color="#6B7280", annotation_text="Coin flip")
-        fig2.add_hline(y=57.8, line_dash="dash", line_color="#00B4D8", annotation_text="Holdout baseline")
+        if holdout:
+            fig2.add_hline(y=holdout, line_dash="dash", line_color="#00B4D8", annotation_text="Holdout baseline")
         fig2.update_layout(
             paper_bgcolor="#0A0E1A", plot_bgcolor="#111827",
             font=dict(color="#F9FAFB"),
@@ -646,8 +804,9 @@ elif page == "Model Accuracy":
             if len(rolling) >= 5:
                 rolling["Rolling"] = rolling["MLCorrect"].rolling(10, min_periods=1).mean() * 100
                 fig3 = px.line(rolling, x="Date", y="Rolling", line_shape="spline")
-                fig3.add_hline(y=57.8, line_dash="dash", line_color="#00B4D8",
-                               annotation_text="Holdout 57.8%")
+                if holdout:
+                    fig3.add_hline(y=holdout, line_dash="dash", line_color="#00B4D8",
+                                   annotation_text=f"Holdout {holdout:.1f}%")
                 fig3.add_hline(y=50, line_dash="dot", line_color="#6B7280",
                                annotation_text="Coin flip")
                 fig3.update_traces(line_color="#00B4D8", line_width=2)
@@ -661,6 +820,16 @@ elif page == "Model Accuracy":
                 st.plotly_chart(fig3, use_container_width=True)
         else:
             st.info(f"Rolling accuracy chart will appear once {max(0, 5-completed)} more games complete.")
+
+        # Data quality (for the model's maintainer) — tucked away at the bottom
+        h_status, h_detail, h_issues = data_health()
+        h_value = {"clean": "clean", "stale": "check is stale", "never_run": "not checked yet",
+                   "error": "unavailable"}.get(h_status) or f"{int(h_issues['Remaining'].sum())} open issues"
+        with st.expander(f"Data quality · {h_value}"):
+            st.caption(h_detail)
+            if not h_issues.empty:
+                st.dataframe(h_issues, hide_index=True, use_container_width=True)
+                st.caption("See logs/data_audit_latest.txt; duplicates need a manual fix.")
 
     except Exception as e:
         st.error(f"Error: {e}")
@@ -698,7 +867,7 @@ elif page == "Team Stats":
             ROUND(ts.FF_Pct,   1)                              AS "FF%",
             ROUND(ts.xGF_Pct,  1)                              AS "xGF%",
             ROUND(ts.HDCF_Pct, 1)                              AS "HDCF%",
-            ROUND(ts.PDO,      1)                              AS PDO,
+            ROUND(CASE WHEN ts.PDO < 2 THEN ts.PDO * 100 ELSE ts.PDO END, 1) AS PDO,  -- NHL API stores a ratio
             ROUND(ts.SV_Pct,   2)                              AS "SV%",
             ROUND(ts.SH_Pct,   1)                              AS "SH%",
             ROUND(gg.total_GF * 1.0 / NULLIF(gg.total_GP, 0), 2) AS "GF/G",
@@ -730,13 +899,19 @@ elif page == "Team Stats":
             "Home/Away":  ["Team", "Home W%", "Away W%", "GF/G", "GA/G"],
         }
 
+        # Hide stats with no data this season (xGF%/HDCF% etc. aren't available for 2026-27)
+        shown = [c for c in cols_map[view] if teams_df[c].notna().any()]
+        missing = [c for c in cols_map[view] if c not in shown]
+        if missing:
+            st.caption(f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} not available for {season}.")
         st.dataframe(
-            teams_df[cols_map[view]],
+            teams_df[shown],
             use_container_width=True,
             hide_index=True,
             height=580,
         )
 
+    if not teams_df.empty and teams_df["xGF%"].notna().any() and teams_df["HDCF%"].notna().any():
         # Scatter plot
         st.markdown("### xGF% vs HDCF% — POSSESSION QUALITY")
         fig4 = px.scatter(
@@ -1129,7 +1304,7 @@ elif page == "Stats Guide":
             ("Model Confidence %",
              "The ensemble model's estimated probability that the predicted winner actually wins, expressed as a percentage.",
              "Confidence = max(P(home win), P(away win)) from the RF + GB ensemble",
-             ">=65% = High confidence (green). 55-65% = Medium (yellow). <55% = Low (red). Holdout accuracy (late 2025-26 games) is 57.8%."),
+             "65%+ = Strong pick. 55-65% = Lean. Under 55% = Toss-up. Model Accuracy shows how often each tier is right."),
         ]
 
         for name, what, formula, interpretation in stats3:
@@ -1143,17 +1318,17 @@ elif page == "Stats Guide":
         col1, col2, col3 = st.columns(3)
         with col1:
             st.markdown("""
-            **Natural Stat Trick**
-            - CF%, FF%, xGF%, HDCF%
-            - GSAX, PDO
-            - All 5-on-5 splits
+            **NHL Official API**
+            - Schedules, scores & standings
+            - Shot attempts (CF%), PDO
+            - Player & goalie game logs, lineups
             """)
         with col2:
             st.markdown("""
-            **NHL Official API**
-            - Game schedules & scores
-            - Roster & player data
-            - Starting goalies & lineups
+            **Natural Stat Trick**
+            - xGF%, HDCF%, GSAX
+            - 2024-25 and 2025-26 seasons
+            - Not available for 2026-27
             """)
         with col3:
             st.markdown("""
@@ -1167,271 +1342,124 @@ elif page == "Stats Guide":
 # PAGE — PLAYOFFS
 # ═══════════════════════════════════════════════════════════════
 elif page == "Playoffs":
-    st.title("2025–26 NHL PLAYOFFS")
-    st.caption("First Round — Live Series Tracker & Predictions")
+    st.title("PLAYOFFS")
+    seasons = list(pl.PLAYOFF_SEASONS)
+    season = st.selectbox("Season", seasons, index=seasons.index(pl.DEFAULT_PLAYOFF_SEASON),
+                          format_func=lambda s: pl.PLAYOFF_SEASONS[s])
+    label = pl.PLAYOFF_SEASONS[season]
+    rounds = pl.build_bracket(q(pl.playoff_games_sql(season)), pl.team_strength(q(pl.strength_sql(season))))
 
-    # ── Helper: series win probability ──────────────────────────
-    def series_win_prob(wins_a, wins_b, game_num, p_home, p_away):
-        """
-        Recursive P(home-ice team wins series).
-        game_num: next game to be played (1-7).
-        Home-ice team hosts games 1,2,5,7; away team hosts 3,4,6.
-        """
-        if wins_a >= 4: return 1.0
-        if wins_b >= 4: return 0.0
-        a_at_home = game_num in (1, 2, 5, 7)
-        p = p_home if a_at_home else p_away
-        return (p * series_win_prob(wins_a + 1, wins_b, game_num + 1, p_home, p_away) +
-                (1 - p) * series_win_prob(wins_a, wins_b + 1, game_num + 1, p_home, p_away))
+    def series_side(name, color, wins, prob, over, won, seed=""):
+        state = ("won" if won else "lost") if over else ""
+        odds = "" if over or prob is None else f"<span class='od'>{prob * 100:.0f}%</span>"
+        wins_html = "" if wins is None else f"<span class='wn'>{wins}</span>"
+        seed_html = f"<span class='seed'>{esc(seed)}</span>" if seed else ""
+        won_style = f" style='color:{color}'" if state == "won" else ""
+        wins_html = wins_html.replace("class='wn'", f"class='wn'{won_style}")
+        return (f"<div class='sr {state}'>{seed_html}{dot(color)}"
+                f"<span class='nm'{won_style}>{esc(name)}</span>{odds}{wins_html}</div>")
 
-    # ── Load all 2025-26 playoff games ───────────────────────────
-    playoff_df = q("""
-        SELECT
-            g.GameID,
-            g.GameDate,
-            t1.TeamName  AS Away,    t1.TeamID AS AwayID,    t1.Abbreviation AS AwayAbbr,
-            t2.TeamName  AS Home,    t2.TeamID AS HomeID,    t2.Abbreviation AS HomeAbbr,
-            g.AwayScore, g.HomeScore,
-            t3.TeamName  AS Winner,  t3.TeamID AS WinnerID,
-            g.OvertimeFlag,
-            LEAST(t1.TeamID, t2.TeamID)    AS T1ID,
-            GREATEST(t1.TeamID, t2.TeamID) AS T2ID
-        FROM Games g
-        JOIN Teams t1 ON g.AwayTeamID = t1.TeamID
-        JOIN Teams t2 ON g.HomeTeamID = t2.TeamID
-        LEFT JOIN Teams t3 ON g.WinnerTeamID = t3.TeamID
-        WHERE g.GameType = 'Playoffs' AND g.Season = '2025-26'
-        ORDER BY g.GameDate
-    """)
+    def split_bar(p_hi, hc, oc):
+        return (f"<div class='split'><span style='width:{p_hi * 100:.0f}%;background:{hc}'></span>"
+                f"<span style='width:{(1 - p_hi) * 100:.0f}%;background:{oc}'></span></div>")
 
-    # ── Load regular-season team strength ────────────────────────
-    strength_df = q("""
-        SELECT
-            ts.TeamID,
-            t.TeamName,
-            t.Conference,
-            t.Abbreviation,
-            ts.Point_Pct,
-            ts.xGF_Pct,
-            ts.GF,
-            ts.GA,
-            ts.GP,
-            ROUND(ts.GF * 1.0 / NULLIF(ts.GP, 0), 2) AS GF_per_G,
-            ROUND(ts.GA * 1.0 / NULLIF(ts.GP, 0), 2) AS GA_per_G
-        FROM TeamStandings ts
-        JOIN Teams t ON ts.TeamID = t.TeamID
-        WHERE ts.Season = '2025-26'
-    """)
+    if rounds:
+        # ── Bracket and results ──
+        final = next((r for r in rounds if r["round"] == 4), None)
+        champ = final["series"][0]["winner"] if final and final["series"] else None
+        live = any(not s["series_over"] for r in rounds for s in r["series"])
+        st.markdown(f"## {label.upper()}")
+        st.caption(f"{champ} won the Stanley Cup" if champ else
+                   "Live series tracker with series-win odds" if live else "Results by round")
+        if champ:
+            show_html(f"<div class='champ' style='border-color:{team_color(champ)};background:{team_color(champ)}1F'>🏆 <b>{esc(champ)}</b> — Stanley Cup champions</div>")
 
-    if playoff_df.empty:
-        st.info("No 2025–26 playoff data found.")
-    else:
-        # Build strength lookup
-        strength = {}
-        for _, row in strength_df.iterrows():
-            strength[int(row["TeamID"])] = {
-                "name":     row["TeamName"],
-                "abbr":     row["Abbreviation"],
-                "conf":     row["Conference"],
-                "pt_pct":   float(row["Point_Pct"] or 0.5),
-                "xgf_pct":  float(row["xGF_Pct"] or 50) / 100,
-                "gf_pg":    float(row["GF_per_G"] or 3.0),
-                "ga_pg":    float(row["GA_per_G"] or 3.0),
-            }
-
-        # Group games by matchup pair
-        series_map = {}
-        for _, game in playoff_df.iterrows():
-            key = (int(game["T1ID"]), int(game["T2ID"]))
-            series_map.setdefault(key, []).append(game)
-
-        # Build series data
-        series_list = []
-        for key, games in series_map.items():
-            games_sorted = sorted(games, key=lambda g: g["GameDate"])
-            g1 = games_sorted[0]
-            home_ice_id   = int(g1["HomeID"])
-            away_seed_id  = int(g1["AwayID"])
-            home_ice_name = g1["Home"]
-            away_seed_name = g1["Away"]
-
-            # Count wins for each team
-            hi_wins = sum(1 for g in games_sorted
-                          if pd.notna(g["WinnerID"]) and int(g["WinnerID"]) == home_ice_id)
-            opp_wins = sum(1 for g in games_sorted
-                           if pd.notna(g["WinnerID"]) and int(g["WinnerID"]) == away_seed_id)
-
-            completed_games = [g for g in games_sorted if pd.notna(g["HomeScore"])]
-            total_played    = len(completed_games)
-            next_game_num   = total_played + 1
-
-            # Per-game win probability for home-ice team
-            hi_s   = strength.get(home_ice_id,  {"pt_pct": 0.5, "xgf_pct": 0.5})
-            opp_s  = strength.get(away_seed_id, {"pt_pct": 0.5, "xgf_pct": 0.5})
-            HOME_ICE_BONUS = 0.04
-            strength_adj = (hi_s["pt_pct"] - opp_s["pt_pct"]) * 0.25 + \
-                           (hi_s["xgf_pct"] - opp_s["xgf_pct"]) * 0.15
-            strength_adj = max(-0.20, min(0.20, strength_adj))
-
-            p_hi_home = min(0.82, max(0.18, 0.5 + strength_adj + HOME_ICE_BONUS))
-            p_hi_away = min(0.82, max(0.18, 0.5 + strength_adj - HOME_ICE_BONUS))
-
-            win_prob = series_win_prob(
-                hi_wins, opp_wins, next_game_num, p_hi_home, p_hi_away
-            ) if hi_wins < 4 and opp_wins < 4 else (1.0 if hi_wins == 4 else 0.0)
-
-            series_list.append({
-                "key":            key,
-                "home_ice_id":    home_ice_id,
-                "home_ice_name":  home_ice_name,
-                "opp_id":         away_seed_id,
-                "opp_name":       away_seed_name,
-                "hi_wins":        hi_wins,
-                "opp_wins":       opp_wins,
-                "total_played":   total_played,
-                "games":          games_sorted,
-                "win_prob_hi":    win_prob,
-                "win_prob_opp":   1.0 - win_prob,
-                "series_over":    hi_wins == 4 or opp_wins == 4,
-                "hi_abbr":        strength.get(home_ice_id, {}).get("abbr", ""),
-                "opp_abbr":       strength.get(away_seed_id, {}).get("abbr", ""),
-            })
-
-        # Sort: active series first (not over), then by largest win prob differential
-        series_list.sort(key=lambda s: (s["series_over"], -abs(s["win_prob_hi"] - 0.5)))
-
-        st.markdown("### FIRST ROUND SERIES")
-        st.divider()
-
-        # Display each series as a card
-        for s in series_list:
-            hi  = s["home_ice_name"]
-            opp = s["opp_name"]
-            hi_w  = s["hi_wins"]
-            opp_w = s["opp_wins"]
-            prob_hi  = s["win_prob_hi"]
-            prob_opp = s["win_prob_opp"]
-
-            if s["series_over"]:
-                if hi_w == 4:
-                    leader_str = f"**{hi}** wins series {hi_w}–{opp_w}"
-                    badge = "🏆"
+        for r in reversed(rounds):
+            st.markdown(f"### {r['name'].upper()}")
+            cols = st.columns(2)
+            for i, s in enumerate(r["series"]):
+                hi, opp = s["home_ice_name"], s["opp_name"]
+                hc, oc = match_colors(hi, opp)
+                hw, ow = s["hi_wins"], s["opp_wins"]
+                if s["series_over"]:
+                    lead = f"🏆 {s['winner']} wins {max(hw, ow)}–{min(hw, ow)}"
+                elif hw != ow:
+                    lead = f"{hi if hw > ow else opp} leads {max(hw, ow)}–{min(hw, ow)}"
                 else:
-                    leader_str = f"**{opp}** wins series {opp_w}–{hi_w}"
-                    badge = "🏆"
-            elif hi_w > opp_w:
-                leader_str = f"**{hi}** leads {hi_w}–{opp_w}"
-                badge = "🟢"
-            elif opp_w > hi_w:
-                leader_str = f"**{opp}** leads {opp_w}–{hi_w}"
-                badge = "🟡"
-            else:
-                leader_str = f"Series tied {hi_w}–{opp_w}"
-                badge = "⚪"
+                    lead = f"Series tied {hw}–{ow}"
+                conf_tag = "" if s["conf"] == "Final" else esc(s["conf"])
+                with cols[i % 2].container(border=True):
+                    show_html(
+                        f"<div class='sr-head'><span>{esc(lead)}</span><span>{conf_tag}</span></div>"
+                        + series_side(hi, hc, hw, s["win_prob_hi"], s["series_over"], s["winner"] == hi)
+                        + series_side(opp, oc, ow, s["win_prob_opp"], s["series_over"], s["winner"] == opp)
+                        + ("" if s["series_over"] else split_bar(s["win_prob_hi"], hc, oc)))
+                    with st.expander(f"Game log ({len(s['games'])})"):
+                        st.dataframe(pd.DataFrame(s["games"]).rename(columns=str.title),
+                                     use_container_width=True, hide_index=True)
+        st.caption("Series odds use regular-season points % and shot share, plus home ice (≈+4% per home game).")
 
-            with st.expander(f"{badge}  {hi} vs {opp}  —  {leader_str}", expanded=True):
-                col_a, col_b, col_c = st.columns([2, 1, 2])
+    elif season == pl.RACE_SEASON:
+        # ── Playoff race: "if the playoffs started today" ──
+        st.markdown(f"## {label.upper()}")
+        try:
+            race = playoff_race()
+        except Exception as e:
+            st.error(f"NHL standings unavailable right now ({e}). Try again in a few minutes.")
+            st.stop()
+        as_of = (datetime.strptime(race["as_of"], "%Y-%m-%d").strftime("%B %d").replace(" 0", " ")
+                 if race["as_of"] else "today")
+        st.caption(f"Playoff race through {as_of} — the bracket below is who'd play if the season ended today")
+        legend = " · ".join(f"<span class='clinch'>{k}</span> {esc(v)}" for k, v in pl.CLINCH_LEGEND.items())
+        show_html(f"""<div class='race-x'>
+            <div><b>How teams get in:</b> the top 3 in each division, plus 2 wild cards per conference (the next-best point totals).</div>
+            <div><b>Ties</b> are broken by points %, then regulation wins, regulation + OT wins, total wins, head-to-head, goal differential, and goals for.</div>
+            <div><b>Clinch marks:</b> {legend}. They appear as teams lock up spots (or get eliminated) late in the season.</div>
+            </div>""")
 
-                with col_a:
-                    st.markdown(f"#### {hi}")
-                    st.metric("Series Wins", hi_w)
-                    if not s["series_over"]:
-                        bar_pct = int(round(prob_hi * 100))
-                        st.progress(prob_hi)
-                        st.caption(f"Predicted series win: **{bar_pct}%**")
-                    else:
-                        st.caption("Home ice" if hi_w == 4 else "Eliminated")
+        def race_table(rows, wild):
+            head = ("<tr><th></th><th>Team</th><th class='n'>GP</th><th class='n'>PTS</th><th class='n'>P%</th>"
+                    "<th class='n'>RW</th><th class='n'>GD</th><th class='n'>L10</th>"
+                    + ("<th class='n'>vs line</th>" if wild else "") + "<th class='n'>Left</th></tr>")
+            body = []
+            for i, r in enumerate(rows):
+                cls = ("in" if r["in"] else "out") + (" cut" if wild and i == 2 else "")
+                clinch = f"<span class='clinch' title='{esc(pl.CLINCH_LEGEND.get(r['clinch'], ''))}'>{esc(r['clinch'])}</span>" if r["clinch"] else ""
+                line = "—" if r.get("vs_line") is None else f"{r['vs_line']:+d}"
+                line_cls = "w" if (r.get("vs_line") or 0) > 0 else "l" if (r.get("vs_line") or 0) < 0 else ""
+                body.append(
+                    f"<tr class='{cls}'><td class='seed'>{esc(r['seed'])}</td>"
+                    f"<td>{dot(team_color(r['team']))}{esc(r['team'])}{clinch}</td>"
+                    f"<td class='n'>{r['gp']}</td><td class='n'><b>{r['pts']}</b></td><td class='n'>{r['pt_pct']}</td>"
+                    f"<td class='n'>{r['rw']}</td><td class='n'>{r['gd']:+d}</td><td class='n'>{esc(r['l10'])}</td>"
+                    + (f"<td class='n {line_cls}'>{line}</td>" if wild else "")
+                    + f"<td class='n'>{r['games_left']}</td></tr>")
+            return f"<div class='rt-wrap'><table class='rt'><thead>{head}</thead><tbody>{''.join(body)}</tbody></table></div>"
 
-                with col_b:
-                    st.markdown("<div style='text-align:center;padding-top:40px;font-size:1.6rem;'>VS</div>",
-                                unsafe_allow_html=True)
-
-                with col_c:
-                    st.markdown(f"#### {opp}")
-                    st.metric("Series Wins", opp_w)
-                    if not s["series_over"]:
-                        bar_pct = int(round(prob_opp * 100))
-                        st.progress(prob_opp)
-                        st.caption(f"Predicted series win: **{bar_pct}%**")
-                    else:
-                        st.caption("Eliminated" if opp_w < 4 else "Winner")
-
-                # Game log
-                st.markdown("**Game Log**")
-                game_rows = []
-                gnum = 0
-                for g in s["games"]:
-                    gnum += 1
-                    if pd.notna(g["HomeScore"]):
-                        aw_s = int(g["AwayScore"])
-                        hm_s = int(g["HomeScore"])
-                        ot = " (OT)" if g["OvertimeFlag"] else ""
-                        w = g["Winner"] or "—"
-                        game_rows.append({
-                            "Game": f"G{gnum}",
-                            "Date": str(g["GameDate"]),
-                            "Away": g["Away"],
-                            "Home": g["Home"],
-                            "Score": f"{aw_s}–{hm_s}{ot}",
-                            "Winner": w,
-                        })
-                    else:
-                        game_rows.append({
-                            "Game": f"G{gnum}",
-                            "Date": str(g["GameDate"]),
-                            "Away": g["Away"],
-                            "Home": g["Home"],
-                            "Score": "—",
-                            "Winner": "Pending",
-                        })
-
-                if game_rows:
-                    st.dataframe(
-                        pd.DataFrame(game_rows),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-        # ── Series Prediction Summary ─────────────────────────────
-        st.divider()
-        st.markdown("### SERIES WINNER PREDICTIONS")
-
-        east = []
-        west = []
-        for s in series_list:
-            hi_id   = s["home_ice_id"]
-            opp_id  = s["opp_id"]
-            pred_winner = s["home_ice_name"] if s["win_prob_hi"] >= 0.5 else s["opp_name"]
-            pred_prob   = max(s["win_prob_hi"], s["win_prob_opp"])
-            pred_conf_str = f"{int(pred_prob*100)}% confident"
-
-            row = {
-                "Matchup":        f"{s['home_ice_name']} vs {s['opp_name']}",
-                "Predicted Winner": pred_winner,
-                "Confidence":     pred_conf_str,
-                "Series":         f"{s['hi_wins']}–{s['opp_wins']}",
-            }
-
-            conf = strength.get(s["home_ice_id"], {}).get("conf", "Unknown")
-
-            if conf == "Eastern":
-                east.append(row)
-            else:
-                west.append(row)
-
-        col_east, col_west = st.columns(2)
-        with col_east:
-            st.markdown("#### EASTERN CONFERENCE")
-            if east:
-                st.dataframe(pd.DataFrame(east), use_container_width=True, hide_index=True)
-        with col_west:
-            st.markdown("#### WESTERN CONFERENCE")
-            if west:
-                st.dataframe(pd.DataFrame(west), use_container_width=True, hide_index=True)
-
-        st.divider()
-        st.caption(
-            "Series win probability is calculated using a Markov model seeded with regular-season "
-            "Point%, xGF%, and home-ice advantage (≈+4%). Probabilities update automatically as "
-            "results are loaded into the database."
-        )
+        for c in race["conferences"]:
+            st.markdown(f"## {c['name'].upper()} CONFERENCE")
+            show_html("<div class='sub-t'>If the playoffs started today</div>")
+            matchups = [m for b in c["bracket"] for m in b["series"]]
+            cols = st.columns(2)
+            for i, m in enumerate(matchups):
+                hc, oc = match_colors(m["hi"], m["opp"])
+                fav = m["hi"] if m["win_prob_hi"] >= 0.5 else m["opp"]
+                with cols[i % 2].container(border=True):
+                    show_html(
+                        f"<div class='sr-head'><span>{esc(m['label'])}</span><span>{esc(m['hi_seed'])} has home ice</span></div>"
+                        + series_side(m["hi"], hc, None, m["win_prob_hi"], False, False, m["hi_seed"])
+                        + series_side(m["opp"], oc, None, m["win_prob_opp"], False, False, m["opp_seed"])
+                        + split_bar(m["win_prob_hi"], hc, oc)
+                        + f"<div class='split-lbl'><span>Projected series winner: <b>{esc(fav)}</b></span></div>")
+            show_html("<div class='sub-t'>Division leaders</div>")
+            cols = st.columns(2)
+            for i, d in enumerate(c["divisions"]):
+                with cols[i % 2]:
+                    st.markdown(f"**{d['name']}**")
+                    show_html(race_table(d["teams"], False))
+            show_html("<div class='sub-t'>Wild card race</div>" + race_table(c["wildcard"], True))
+            st.caption("Dashed line = playoff cut-off. \"vs line\" is points ahead of the first team out "
+                       "(wild-card holders) or behind the last wild card (everyone chasing).")
+    else:
+        st.markdown(f"## {label.upper()}")
+        st.info(f"No {label} data yet.")
