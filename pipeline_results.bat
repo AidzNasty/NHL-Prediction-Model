@@ -8,6 +8,7 @@ cd /d "C:\Users\PC\OneDrive - Suffolk University\Prediction Models\NHL"
 set PYTHON=C:\Users\PC\anaconda3\python.exe
 
 echo [%date% %time%] Starting results pipeline...
+if not exist logs mkdir logs
 
 echo Updating 2026-27 schedule and final scores from NHL API...
 %PYTHON% seed_season.py
@@ -16,7 +17,11 @@ echo Scraping any 2026-27 box scores not yet in DB (catches up missed days)...
 %PYTHON% scrape_gamestats.py --season 2026-27
 
 echo Scraping any 2026-27 player game logs not yet in DB...
-%PYTHON% scrape_player_gamelogs.py --backfill --season 2026-27
+%PYTHON% scrape_playergamelog.py --season 2026-27
+
+echo Auditing last 14 days vs NHL API and repairing gaps (logged to DataQualityLog)...
+%PYTHON% audit_data.py --season 2026-27 --days 14 --apply --log --list 5 > logs\data_audit_latest.txt 2>&1
+if errorlevel 1 echo   [DATA AUDIT] Issues remain - see logs\data_audit_latest.txt
 
 echo Backfilling predictions for any finished 2026-27 games that were never predicted...
 %PYTHON% fill_missing_predictions.py --all-missing --season 2026-27

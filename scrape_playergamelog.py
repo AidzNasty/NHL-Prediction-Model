@@ -11,6 +11,10 @@ home-team abbreviation), then the boxscore is fetched and parsed.
 Fields populated from the boxscore player entries:
     Goals, Assists, Points, PlusMinus, PIM, Shots (sog), Hits,
     Blocks (blockedShots), Giveaways, Takeaways, TOI (sec), PPGoals
+Goalie rows also get (added to the table automatically on first run):
+    IsGoalie, GoalieStarter, ShotsAgainst, Saves, GoalsAgainst,
+    EvenStrengthGoalsAgainst, PowerPlayGoalsAgainst, ShorthandedGoalsAgainst,
+    Decision ('W' / 'L' / 'O' or NULL)
 Fields the boxscore endpoint does not expose are stored as 0
     (TOI_PP, TOI_SH, PPAssists, SHGoals, SHAssists, FaceoffWins, FaceoffLosses),
 matching the existing rows in the table.
@@ -25,6 +29,9 @@ python scrape_playergamelog.py --season 2025-26          # all games missing log
 python scrape_playergamelog.py --season 2025-26 --limit 5   # test
 python scrape_playergamelog.py --date 2026-04-06         # one date
 python scrape_playergamelog.py --game 2463               # one DB GameID
+python scrape_playergamelog.py --season 2025-26 --goalies-only
+    # fill goalie stats on games that already have logs (no skater re-scrape)
+python scrape_playergamelog.py --local-db test.duckdb ...   # test against a local file
 """
 
 import os
@@ -37,15 +44,14 @@ import duckdb
 from datetime import date
 from dotenv import load_dotenv
 
+from db_connection import ensure_columns
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 load_dotenv()
 TOKEN = os.getenv("MOTHERDUCK_TOKEN")
 DB    = os.getenv("MOTHERDUCK_DB", "my_db")
-
-if not TOKEN:
-    raise ValueError("MOTHERDUCK_TOKEN not found in .env file")
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
 
@@ -62,14 +68,39 @@ parser.add_argument("--force",  action="store_true",
 parser.add_argument("--auto-add", dest="auto_add", action="store_true",
                     help="Insert players missing from the Players table (from NHL API) "
                          "instead of skipping them")
+parser.add_argument("--goalies-only", dest="goalies_only", action="store_true",
+                    help="Only fill goalie stats on games that already have "
+                         "PlayerGameLog rows but no goalie stats yet")
+parser.add_argument("--local-db", dest="local_db", default=None,
+                    help="Use a local DuckDB file instead of MotherDuck (testing)")
 args = parser.parse_args()
+
+if not TOKEN and not args.local_db:
+    raise ValueError("MOTHERDUCK_TOKEN not found in .env file")
+
+GOALIE_COLS = [
+    ("IsGoalie",                 "BOOLEAN"),
+    ("GoalieStarter",            "BOOLEAN"),
+    ("ShotsAgainst",             "INTEGER"),
+    ("Saves",                    "INTEGER"),
+    ("GoalsAgainst",             "INTEGER"),
+    ("EvenStrengthGoalsAgainst", "INTEGER"),
+    ("PowerPlayGoalsAgainst",    "INTEGER"),
+    ("ShorthandedGoalsAgainst",  "INTEGER"),
+    ("Decision",                 "VARCHAR"),
+]
 
 # ============================================================
 # Connect
 # ============================================================
-print(f"Connecting to MotherDuck: {DB}...")
-con = duckdb.connect(f"md:{DB}?motherduck_token={TOKEN}")
+if args.local_db:
+    print(f"Connecting to local DuckDB: {args.local_db}...")
+    con = duckdb.connect(args.local_db)
+else:
+    print(f"Connecting to MotherDuck: {DB}...")
+    con = duckdb.connect(f"md:{DB}?motherduck_token={TOKEN}")
 print("Connected!\n")
+ensure_columns(con, "PlayerGameLog", GOALIE_COLS)
 
 # ============================================================
 # Helpers
@@ -235,7 +266,12 @@ where = [
     "g.AwayScore IS NOT NULL",
     f"g.Season = '{args.season}'",
 ]
-if not args.force:
+if args.goalies_only:
+    # games that HAVE logs but whose goalie stats were never filled
+    where.append("pgl.GameID IS NOT NULL")
+    where.append("""g.GameID NOT IN (SELECT GameID FROM PlayerGameLog
+                                     WHERE ShotsAgainst IS NOT NULL)""")
+elif not args.force:
     where.append("pgl.GameID IS NULL")   # only games with no rows yet
 if args.date:
     where.append(f"g.GameDate = '{args.date}'")
@@ -274,9 +310,31 @@ INSERT INTO PlayerGameLog (
     PlayerGameLogID, PlayerID, GameID, TeamID, GameDate, Season, IsHome,
     Goals, Assists, Points, PlusMinus, PIM, Shots, Hits, Blocks,
     Giveaways, Takeaways, TOI, TOI_PP, TOI_SH,
-    PPGoals, PPAssists, SHGoals, SHAssists, FaceoffWins, FaceoffLosses, GameType
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    PPGoals, PPAssists, SHGoals, SHAssists, FaceoffWins, FaceoffLosses, GameType,
+    IsGoalie, GoalieStarter, ShotsAgainst, Saves, GoalsAgainst,
+    EvenStrengthGoalsAgainst, PowerPlayGoalsAgainst, ShorthandedGoalsAgainst, Decision
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 """
+
+GOALIE_UPDATE_SQL = """
+UPDATE PlayerGameLog SET
+    IsGoalie = TRUE, GoalieStarter = ?, ShotsAgainst = ?, Saves = ?, GoalsAgainst = ?,
+    EvenStrengthGoalsAgainst = ?, PowerPlayGoalsAgainst = ?, ShorthandedGoalsAgainst = ?,
+    Decision = ?
+WHERE GameID = ? AND PlayerID = ?
+"""
+
+
+def goalie_values(p):
+    """Goalie stat columns from a boxscore goalie entry (in INSERT order)."""
+    gi = lambda k: int(p.get(k, 0) or 0)
+    return [True, bool(p.get("starter")), gi("shotsAgainst"), gi("saves"),
+            gi("goalsAgainst"), gi("evenStrengthGoalsAgainst"),
+            gi("powerPlayGoalsAgainst"), gi("shorthandedGoalsAgainst"),
+            p.get("decision")]
+
+
+SKATER_GOALIE_VALUES = [False, None, None, None, None, None, None, None, None]
 
 games_done = rows_inserted = players_skipped = games_failed = 0
 
@@ -307,7 +365,9 @@ for gi, (game_id, game_date, season, game_type,
             continue
 
         # Idempotent: clear any existing rows for this game so re-runs don't duplicate
-        con.execute(f"DELETE FROM PlayerGameLog WHERE GameID = {game_id}")
+        # (goalies-only mode updates goalie rows in place instead)
+        if not args.goalies_only:
+            con.execute(f"DELETE FROM PlayerGameLog WHERE GameID = {game_id}")
 
         game_rows = 0
         game_skips = []
@@ -315,7 +375,8 @@ for gi, (game_id, game_date, season, game_type,
                                        ("awayTeam", away_id, False)]:
             lk = build_team_lookup(team_id)
             side_data = pbg.get(side, {})
-            for group in ("forwards", "defense", "goalies"):
+            groups = ("goalies",) if args.goalies_only else ("forwards", "defense", "goalies")
+            for group in groups:
                 for p in side_data.get(group, []):
                     raw = p.get("name", {}).get("default", "")
                     pid = match_player(lk, glob, raw)
@@ -327,6 +388,17 @@ for gi, (game_id, game_date, season, game_type,
                         game_skips.append(f"{side[:4]}:{raw}")
                         players_skipped += 1
                         continue
+
+                    is_goalie = group == "goalies"
+                    if args.goalies_only:
+                        exists = con.execute(
+                            "SELECT COUNT(*) FROM PlayerGameLog WHERE GameID = ? AND PlayerID = ?",
+                            [game_id, pid]).fetchone()[0]
+                        if exists:
+                            con.execute(GOALIE_UPDATE_SQL, goalie_values(p)[1:] + [game_id, pid])
+                            game_rows += 1
+                            continue
+                        # goalie row was never inserted (e.g. unmatched before): insert it
 
                     goals   = int(p.get("goals", 0) or 0)
                     assists = int(p.get("assists", 0) or 0)
@@ -346,7 +418,7 @@ for gi, (game_id, game_date, season, game_type,
                         0, 0, 0,                                # PPAssists, SHGoals, SHAssists
                         0, 0,                                   # FaceoffWins, FaceoffLosses (only pct given)
                         game_type,
-                    ])
+                    ] + (goalie_values(p) if is_goalie else SKATER_GOALIE_VALUES))
                     next_id += 1
                     game_rows += 1
 

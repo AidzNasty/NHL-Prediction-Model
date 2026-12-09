@@ -1,14 +1,15 @@
 """
 backfill_predictions.py
 ------------------------
-Re-predict the existing 2025-26 Predictions rows with the NEW point-in-time
+Re-predict the existing Predictions rows of one season (default 2025-26) with the NEW point-in-time
 model, using WALK-FORWARD (each game predicted by a model trained only on
 games strictly before it) so the backfilled accuracy is honest — the same
 methodology that produced backtest.py's 54.7%, NOT an in-sample fit.
 
 Safety:
-  - Snapshots the current 2025-26 rows into Predictions_backup_prebackfill
-    (created once; never overwritten) before any UPDATE, so this is reversible.
+  - Snapshots the season's current rows into Predictions_backup_prebackfill
+    (2025-26) or Predictions_backup_prebackfill_<season> (other seasons),
+    created once and never overwritten, before any UPDATE -> reversible.
   - Only UPDATEs rows that already exist (does not insert new games).
 
 Updates per row: PredictedWinner(+TeamID), PredictedHome/AwayScore,
@@ -17,6 +18,7 @@ recomputes MLCorrect / ActualOutcomeCorrect against the stored actual result.
 
     python backfill_predictions.py            # do it
     python backfill_predictions.py --dry-run  # compute + report, write nothing
+    python backfill_predictions.py --season 2026-27 --dry-run
 """
 
 import argparse
@@ -27,7 +29,7 @@ from sklearn.ensemble import GradientBoostingClassifier
 
 from db_features import get_connection
 from pit_features import load_games, build_feature_table
-from team_model import TeamModel, W_RF, W_GB, W_LR
+from team_model import TeamModel, fit_winner
 
 STEP_DAYS = 7
 SEASON = "2025-26"
@@ -37,7 +39,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--step", type=int, default=STEP_DAYS)
+    ap.add_argument("--season", type=str, default=SEASON)
     args = ap.parse_args()
+    season = args.season
+    backup = ("Predictions_backup_prebackfill" if season == "2025-26"
+              else f"Predictions_backup_prebackfill_{season.replace('-', '_')}")
 
     tm = TeamModel()
     con = get_connection()
@@ -56,21 +62,20 @@ def main():
     existing = {}
     for gid, actual in con.execute(f"""
         SELECT GameID, ActualWinner FROM Predictions
-        WHERE Season = '{SEASON}' AND GameID IS NOT NULL
+        WHERE Season = '{season}' AND GameID IS NOT NULL
           AND PredictedWinner IS NOT NULL
     """).fetchall():
         existing[int(gid)] = actual
-    print(f"  Existing {SEASON} prediction rows: {len(existing)}")
+    print(f"  Existing {season} prediction rows: {len(existing)}")
 
     # Safety backup (once)
     if not args.dry_run:
         con.execute(f"""
-            CREATE TABLE IF NOT EXISTS Predictions_backup_prebackfill AS
-            SELECT * FROM Predictions WHERE Season = '{SEASON}'
+            CREATE TABLE IF NOT EXISTS {backup} AS
+            SELECT * FROM Predictions WHERE Season = '{season}'
         """)
-        n_bak = con.execute(
-            "SELECT COUNT(*) FROM Predictions_backup_prebackfill").fetchone()[0]
-        print(f"  Backup table Predictions_backup_prebackfill: {n_bak} rows")
+        n_bak = con.execute(f"SELECT COUNT(*) FROM {backup}").fetchone()[0]
+        print(f"  Backup table {backup}: {n_bak} rows")
 
     y_w  = meta["y_home_win"].to_numpy()
     y_h  = meta["HomeScore"].to_numpy()
@@ -79,7 +84,7 @@ def main():
     sw   = np.where(meta["IsPlayoff"].to_numpy() == 1, 0.5, 1.0)
     dates = pd.to_datetime(meta["GameDate"])
 
-    season_mask = (meta["Season"] == SEASON).to_numpy()
+    season_mask = (meta["Season"] == season).to_numpy()
     sidx = meta.index[season_mask]
     start, end = dates[sidx].min(), dates[sidx].max()
 
@@ -102,12 +107,8 @@ def main():
         Xtr = scaler.transform(X_np[train])
         Xte = scaler.transform(X_np[block])
 
-        rf = tm._rf().fit(Xtr, y_w[train], sample_weight=sw[train])
-        gb = tm._gb().fit(Xtr, y_w[train], sample_weight=sw[train])
-        lr = tm._lr().fit(Xtr, y_w[train], sample_weight=sw[train])
-        p = (W_RF * rf.predict_proba(Xte)[:, 1]
-             + W_GB * gb.predict_proba(Xte)[:, 1]
-             + W_LR * lr.predict_proba(Xte)[:, 1])
+        wm = fit_winner(X.iloc[train], y_w[train], sample_weight=sw[train])
+        p = np.clip(wm.predict_proba(X.iloc[block]), 0.02, 0.98)
 
         hm = tm._pois().fit(Xtr, y_h[train], sample_weight=sw[train])
         am = tm._pois().fit(Xtr, y_a[train], sample_weight=sw[train])
@@ -177,14 +178,14 @@ def main():
         """, [u["wid"], u["wname"], u["hs"], u["as_"], u["conf"], u["is_ot"],
               u["homeice"], u["xgf"], u["gsax"],
               u["mlc"], (None if u["mlc"] is None else bool(u["mlc"])),
-              u["game_id"], SEASON])
+              u["game_id"], season])
     print(f"  Updated {len(updates)} rows.")
 
     # Verify against DB
     row = con.execute(f"""
         SELECT SUM(CASE WHEN MLCorrect=1 THEN 1 ELSE 0 END),
                SUM(CASE WHEN MLCorrect IS NOT NULL THEN 1 ELSE 0 END)
-        FROM Predictions WHERE Season='{SEASON}' AND PredictedWinner IS NOT NULL
+        FROM Predictions WHERE Season='{season}' AND PredictedWinner IS NOT NULL
     """).fetchone()
     if row and row[1]:
         print(f"  DB now shows: {row[0]}/{row[1]} = {row[0]/row[1]:.1%}")

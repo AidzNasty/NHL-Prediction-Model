@@ -24,3 +24,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Pipeline run logs
+logs/
