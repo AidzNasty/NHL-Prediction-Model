@@ -47,10 +47,19 @@ def normalize(s):
 
 
 def stats_api(endpoint):
-    url  = f"{STATS}{endpoint}?limit=-1&cayenneExp=seasonId={api_season}%20and%20gameTypeId=2"
-    resp = requests.get(url, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-    return resp.json()["data"]
+    # The API returns at most 100 rows per call (limit=-1 is ignored), so page
+    # through with start= until we have the reported total (stable sort needed).
+    sort = "teamId" if endpoint.startswith("team/") else "playerId"
+    rows = []
+    while True:
+        url  = (f"{STATS}{endpoint}?limit=100&start={len(rows)}&sort={sort}"
+                f"&cayenneExp=seasonId={api_season}%20and%20gameTypeId=2")
+        resp = requests.get(url, headers=HEADERS, timeout=30)
+        resp.raise_for_status()
+        page = resp.json()
+        rows += page["data"]
+        if not page["data"] or len(rows) >= page.get("total", 0):
+            return rows
 
 
 def pct(a, b):
@@ -109,7 +118,7 @@ print(f"  {con.execute('SELECT COUNT(*) FROM TeamStandings WHERE Season = ?', [s
 
 # ── Player lookup ─────────────────────────────────────────────
 rows = con.execute("""
-    SELECT p.PlayerID, p.FirstName || ' ' || p.LastName, t.Abbreviation
+    SELECT p.PlayerID, p.FirstName || ' ' || p.LastName, t.Abbreviation, p.LastName
     FROM Players p JOIN Teams t ON p.TeamID = t.TeamID
     WHERE p.IsActive = TRUE
 """).fetchall()
@@ -117,12 +126,21 @@ by_name_team = {(normalize(r[1]), r[2].upper()): r[0] for r in rows}
 by_name = {}
 for r in rows:
     by_name.setdefault(normalize(r[1]), r[0])
+# Fallback for nickname vs formal first names (Matt/Matthew, Will/William):
+# last name + team, only when exactly one active player on that team has it.
+by_last_team = {}
+for r in rows:
+    by_last_team.setdefault((normalize(r[3]), r[2].upper()), []).append(r[0])
 
 
-def resolve(full_name, team_abbrevs):
+def resolve(full_name, team_abbrevs, last_name=None):
     team = (team_abbrevs or "").split(",")[-1].strip().upper()   # most recent team
     key  = normalize(full_name)
-    return by_name_team.get((key, team)) or by_name.get(key)
+    pid  = by_name_team.get((key, team)) or by_name.get(key)
+    if not pid and last_name:
+        same = by_last_team.get((normalize(last_name), team), [])
+        pid  = same[0] if len(same) == 1 else None
+    return pid
 
 
 # ── 2. PlayerStats ────────────────────────────────────────────
@@ -138,7 +156,7 @@ inserted = no_match = 0
 seen     = set()
 
 for r in stats_api("skater/summary"):
-    pid = resolve(r["skaterFullName"], r["teamAbbrevs"])
+    pid = resolve(r["skaterFullName"], r["teamAbbrevs"], r.get("lastName"))
     if not pid or pid in seen:
         no_match += not pid
         continue
@@ -175,7 +193,7 @@ inserted = no_match = 0
 seen     = set()
 
 for r in stats_api("goalie/summary"):
-    pid = resolve(r["goalieFullName"], r["teamAbbrevs"])
+    pid = resolve(r["goalieFullName"], r["teamAbbrevs"], r.get("lastName"))
     if not pid or pid in seen:
         no_match += not pid
         continue
