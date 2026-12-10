@@ -164,8 +164,31 @@ def build_global_lookups():
 
 _first_initial = {pid: norm(fn)[:1] for pid, fn in
                   con.execute("SELECT PlayerID, FirstName FROM Players").fetchall()}
+_bio = {pid: (norm(fn), str(dob)[:10] if dob else None) for pid, fn, dob in
+        con.execute("SELECT PlayerID, FirstName, DateOfBirth FROM Players").fetchall()}
+_landing_cache = {}
 
-def match_player(lk, glob, raw_name, sweater=None, used=()):
+def same_person(pid, nhl_pid):
+    """A league-wide name match only shows a first initial, so it can be a
+    different player who isn't in Players yet (Joey vs Josh Anderson, the two
+    Matt Murrays). Confirm first name + birth date against the NHL bio."""
+    if not nhl_pid or pid not in _bio:
+        return True
+    if nhl_pid not in _landing_cache:
+        try:
+            land = requests.get(f"https://api-web.nhle.com/v1/player/{nhl_pid}/landing",
+                                headers=HEADERS, timeout=15).json()
+            _landing_cache[nhl_pid] = (norm((land.get("firstName") or {}).get("default", "")),
+                                       land.get("birthDate"))
+        except Exception:
+            return True   # API hiccup: keep the old behaviour rather than skip the player
+    first, dob = _landing_cache[nhl_pid]
+    db_first, db_dob = _bio[pid]
+    if dob and db_dob:
+        return dob == db_dob
+    return not first or first == db_first
+
+def match_player(lk, glob, raw_name, sweater=None, used=(), nhl_pid=None):
     """Box-score name -> DB PlayerID. Teammates can share a surname (the
     Protas brothers, two Elias Petterssons), so: prefer same surname + same
     jersey; last-name-only matches must agree on the first initial; and a
@@ -179,7 +202,7 @@ def match_player(lk, glob, raw_name, sweater=None, used=()):
 
     if last and sweater is not None:
         pid = lk.get(f"__jersey__{last}#{int(sweater)}")
-        if pid and pid not in used:
+        if pid and pid not in used and (not initial or _first_initial.get(pid) == initial):
             return pid
 
     def ok(pid, last_only=False):
@@ -192,8 +215,8 @@ def match_player(lk, glob, raw_name, sweater=None, used=()):
         (glob["full"].get(nm), False), (glob["flast"].get(flast), False),               # league-wide,
         (glob["last"].get(last), True),                                                  # unambiguous
     ]
-    for pid, last_only in candidates:
-        if ok(pid, last_only):
+    for i, (pid, last_only) in enumerate(candidates):
+        if ok(pid, last_only) and (i < 3 or same_person(pid, nhl_pid)):
             return pid
     return None
 
@@ -248,6 +271,7 @@ def auto_add_player(nhl_pid, team_id):
     _next_player_id[0] += 1
     _nhl_player_cache[nhl_pid] = pid
     _first_initial[pid] = norm(first)[:1]
+    _bio[pid] = (norm(first), (land.get("birthDate") or None))
     return pid
 
 # schedule cache: date_str -> {home_abbrev: nhl_game_id}
@@ -415,13 +439,17 @@ for gi, (game_id, game_date, season, game_type,
                     parts = norm(p.get("name", {}).get("default", "")).split()
                     num = p.get("sweaterNumber")
                     jpid = lk.get(f"__jersey__{parts[-1]}#{int(num)}") if parts and num is not None else None
+                    # same surname + jersey but a different first initial is a different
+                    # player (Ryan Suter's old #22 is now Pius Suter's)
+                    if jpid and len(parts) >= 2 and _first_initial.get(jpid) != parts[0][:1]:
+                        jpid = None
                     if jpid and jpid not in pre.values():
                         pre[id(p)] = jpid
             used |= set(pre.values())
             for group in groups:
                 for p in side_data.get(group, []):
                     raw = p.get("name", {}).get("default", "")
-                    pid = pre.get(id(p)) or match_player(lk, glob, raw, p.get("sweaterNumber"), used)
+                    pid = pre.get(id(p)) or match_player(lk, glob, raw, p.get("sweaterNumber"), used, p.get("playerId"))
                     if not pid and args.auto_add:
                         nhl_pid = p.get("playerId")
                         if nhl_pid:
