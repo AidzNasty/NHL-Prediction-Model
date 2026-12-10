@@ -381,6 +381,20 @@ for gi, (game_id, game_date, season, game_type,
             games_failed += 1
             continue
 
+        # Boxscore goalie entries have no goals field. If a team's skater goals fall
+        # short of its score, a goalie may have scored (empty-netter): credit it from
+        # the landing summary (shootout goals aren't in it, and goalies don't shoot).
+        goalie_goals = {}
+        box = resp.json()
+        if any(sum(int(p.get("goals", 0) or 0) for g in ("forwards", "defense")
+                   for p in pbg.get(side, {}).get(g, [])) < int(box.get(side, {}).get("score") or 0)
+               for side in ("homeTeam", "awayTeam")):
+            land = requests.get(f"https://api-web.nhle.com/v1/gamecenter/{nhl_id}/landing",
+                                headers=HEADERS, timeout=15).json()
+            for period in land.get("summary", {}).get("scoring", []):
+                for gl in period.get("goals", []):
+                    goalie_goals[gl.get("playerId")] = goalie_goals.get(gl.get("playerId"), 0) + 1
+
         # Idempotent: clear any existing rows for this game so re-runs don't duplicate
         # (goalies-only mode updates goalie rows in place instead)
         if not args.goalies_only:
@@ -430,6 +444,8 @@ for gi, (game_id, game_date, season, game_type,
                         # goalie row was never inserted (e.g. unmatched before): insert it
 
                     goals   = int(p.get("goals", 0) or 0)
+                    if is_goalie:
+                        goals = goalie_goals.get(p.get("playerId"), 0)
                     assists = int(p.get("assists", 0) or 0)
                     con.execute(INSERT_SQL, [
                         next_id, pid, game_id, team_id, game_date, season, is_home,
