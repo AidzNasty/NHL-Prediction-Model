@@ -111,7 +111,9 @@ def strip_accents(s):
     )
 
 def norm(s):
-    return strip_accents((s or "").strip().lower())
+    # box scores sometimes drop the space ("J.Kulich") or hyphenate ("Gustafsson-Nyberg")
+    s = (s or "").lower().replace(".", ". ").replace("-", " ")
+    return " ".join(strip_accents(s).split())
 
 def toi_to_seconds(toi):
     """'17:00' -> 1020. Returns 0 on bad input."""
@@ -129,11 +131,13 @@ def build_team_lookup(team_id):
     if team_id in _team_lookup_cache:
         return _team_lookup_cache[team_id]
     rows = con.execute(
-        f"SELECT PlayerID, FirstName, LastName FROM Players WHERE TeamID = {team_id}"
+        f"SELECT PlayerID, FirstName, LastName, JerseyNumber FROM Players WHERE TeamID = {team_id}"
     ).fetchall()
     lk = {}
-    for pid, fn, ln in rows:
+    for pid, fn, ln, num in rows:
         fn_n, ln_n = norm(fn), norm(ln)
+        if ln_n and num is not None:
+            lk.setdefault(f"__jersey__{ln_n}#{int(num)}", pid)
         if fn_n and ln_n:
             lk[f"{fn_n} {ln_n}"] = pid
             lk[f"{fn_n[0]}. {ln_n}"] = pid
@@ -158,27 +162,39 @@ def build_global_lookups():
     uniq = lambda d: {k: next(iter(v)) for k, v in d.items() if len(v) == 1}
     return {"full": uniq(full), "flast": uniq(flast), "last": uniq(last)}
 
-def match_player(lk, glob, raw_name):
+_first_initial = {pid: norm(fn)[:1] for pid, fn in
+                  con.execute("SELECT PlayerID, FirstName FROM Players").fetchall()}
+
+def match_player(lk, glob, raw_name, sweater=None, used=()):
+    """Box-score name -> DB PlayerID. Teammates can share a surname (the
+    Protas brothers, two Elias Petterssons), so: prefer same surname + same
+    jersey; last-name-only matches must agree on the first initial; and a
+    PlayerID already used in this game is never reused (the second player is
+    left unmatched, so --auto-add adds them as their own player)."""
     nm = norm(raw_name)
     parts = nm.split()
-    flast = f"{parts[0][0]}. {parts[-1]}" if len(parts) >= 2 else None
+    initial = parts[0][:1] if len(parts) >= 2 else None
+    flast = f"{initial}. {parts[-1]}" if initial else None
     last  = parts[-1] if parts else None
 
-    # 1. Team-restricted (most reliable)
-    if nm in lk:
-        return lk[nm]
-    if flast and flast in lk:
-        return lk[flast]
-    if last and f"__last__{last}" in lk:
-        return lk[f"__last__{last}"]
+    if last and sweater is not None:
+        pid = lk.get(f"__jersey__{last}#{int(sweater)}")
+        if pid and pid not in used:
+            return pid
 
-    # 2. League-wide, only when unambiguous (handles traded/moved players)
-    if nm in glob["full"]:
-        return glob["full"][nm]
-    if flast and flast in glob["flast"]:
-        return glob["flast"][flast]
-    if last and last in glob["last"]:
-        return glob["last"][last]
+    def ok(pid, last_only=False):
+        if pid is None or pid in used:
+            return False
+        return not (last_only and initial and _first_initial.get(pid) != initial)
+
+    candidates = [
+        (lk.get(nm), False), (lk.get(flast), False), (lk.get(f"__last__{last}"), True),   # team
+        (glob["full"].get(nm), False), (glob["flast"].get(flast), False),               # league-wide,
+        (glob["last"].get(last), True),                                                  # unambiguous
+    ]
+    for pid, last_only in candidates:
+        if ok(pid, last_only):
+            return pid
     return None
 
 # -- Auto-add players missing from the DB (from NHL API) -------
@@ -231,6 +247,7 @@ def auto_add_player(nhl_pid, team_id):
     ])
     _next_player_id[0] += 1
     _nhl_player_cache[nhl_pid] = pid
+    _first_initial[pid] = norm(first)[:1]
     return pid
 
 # schedule cache: date_str -> {home_abbrev: nhl_game_id}
@@ -371,15 +388,26 @@ for gi, (game_id, game_date, season, game_type,
 
         game_rows = 0
         game_skips = []
+        used = set()   # PlayerIDs already given a row in this game
         for side, team_id, is_home in [("homeTeam", home_id, True),
                                        ("awayTeam", away_id, False)]:
             lk = build_team_lookup(team_id)
             side_data = pbg.get(side, {})
             groups = ("goalies",) if args.goalies_only else ("forwards", "defense", "goalies")
+            # players whose surname + jersey match exactly claim their IDs first
+            pre = {}
+            for group in groups:
+                for p in side_data.get(group, []):
+                    parts = norm(p.get("name", {}).get("default", "")).split()
+                    num = p.get("sweaterNumber")
+                    jpid = lk.get(f"__jersey__{parts[-1]}#{int(num)}") if parts and num is not None else None
+                    if jpid and jpid not in pre.values():
+                        pre[id(p)] = jpid
+            used |= set(pre.values())
             for group in groups:
                 for p in side_data.get(group, []):
                     raw = p.get("name", {}).get("default", "")
-                    pid = match_player(lk, glob, raw)
+                    pid = pre.get(id(p)) or match_player(lk, glob, raw, p.get("sweaterNumber"), used)
                     if not pid and args.auto_add:
                         nhl_pid = p.get("playerId")
                         if nhl_pid:
@@ -388,6 +416,7 @@ for gi, (game_id, game_date, season, game_type,
                         game_skips.append(f"{side[:4]}:{raw}")
                         players_skipped += 1
                         continue
+                    used.add(pid)
 
                     is_goalie = group == "goalies"
                     if args.goalies_only:
