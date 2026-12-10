@@ -306,6 +306,7 @@ where = [
     "g.HomeScore IS NOT NULL",
     "g.AwayScore IS NOT NULL",
     f"g.Season = '{args.season}'",
+    "g.GameType <> 'Preseason'",   # models exclude preseason; prospects would be auto-added
 ]
 if args.goalies_only:
     # games that HAVE logs but whose goalie stats were never filled
