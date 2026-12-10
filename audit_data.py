@@ -23,6 +23,8 @@ Checks (per season)                          Fix with --apply
   player_goals_mismatch  team's logged goals    scrape_playergamelog.py --game
                       != score (unmatched       <id> --force --auto-add
                       players were skipped)
+  short_player_log    fewer rows than players  scrape_playergamelog.py --game
+                      who dressed (boxscore)    <id> --force --auto-add
   missing_goalie_stats   no goalie stats        scrape_playergamelog.py
                                                  --season --goalies-only
   wrong_b2b           back-to-back flags wrong  bulk update
@@ -62,7 +64,7 @@ REPORT_ONLY = {"duplicate_game", "duplicate_gamestats"}
 CHECK_ORDER = ["missing_game", "duplicate_game", "null_score", "wrong_score",
                "wrong_winner", "ot_so_flag", "missing_gamestats", "wrong_shots",
                "duplicate_gamestats", "missing_player_log", "player_goals_mismatch",
-               "missing_goalie_stats", "wrong_b2b"]
+               "short_player_log", "missing_goalie_stats", "wrong_b2b"]
 
 
 # ── NHL API ───────────────────────────────────────────────────
@@ -233,11 +235,24 @@ def run_checks(con, season, nhl, abbr, window=None):
         bad = sides2[sides2["goals"].fillna(0) != sides2["expected_goals"]]
         res["player_goals_mismatch"] = both[both["GameID"].isin(set(bad["GameID"]))].merge(
             bad.groupby("GameID")[["goals", "expected_goals"]].sum().reset_index(), on="GameID")
+        # A full lineup is 20 rows; only team-games below that are checked against
+        # the boxscore (teams sometimes really dress 19), so this stays cheap.
+        short = sides2[sides2["rows"].fillna(0) < 20].copy()
+        dressed = []
+        for r in short.itertuples():
+            js = _get_json(f"https://api-web.nhle.com/v1/gamecenter/{r.nhl_id}/boxscore") or {}
+            pbg = js.get("playerByGameStats", {}).get(f"{r.side}Team", {})
+            dressed.append(sum(len(pbg.get(g, [])) for g in ("forwards", "defense", "goalies"))
+                           if pbg else None)
+        short["box_players"] = dressed
+        res["short_player_log"] = short[short["box_players"].notna()
+                                        & (short["rows"].fillna(0) < short["box_players"])].copy()
         g_ok = set(pl.loc[pl["goalie_rows"] > 0, "GameID"].astype("int64"))
         res["missing_goalie_stats"] = both[both["GameID"].isin(logged)
                                            & ~both["GameID"].isin(g_ok)].copy()
     else:
-        for k in ("missing_player_log", "player_goals_mismatch", "missing_goalie_stats"):
+        for k in ("missing_player_log", "player_goals_mismatch", "short_player_log",
+                  "missing_goalie_stats"):
             res[k] = pd.DataFrame()
 
     # Back-to-back (same rule as update_calculated_fields.py)
@@ -367,8 +382,9 @@ def apply_fixes(con, connect, season, res, by_abbrev, local_db, recheck):
     if len(res["missing_player_log"]):
         con = run_jobs(con, [["--season", season]])
         res = recheck(con)
-    jobs = [["--game", str(int(g)), "--force", "--auto-add"]
-            for g in res["player_goals_mismatch"].get("GameID", pd.Series(dtype=int))]
+    redo = set(res["player_goals_mismatch"].get("GameID", pd.Series(dtype=int))) \
+         | set(res["short_player_log"].get("GameID", pd.Series(dtype=int)))
+    jobs = [["--game", str(int(g)), "--force", "--auto-add"] for g in sorted(redo)]
     if len(res["missing_goalie_stats"]):
         jobs.append(["--season", season, "--goalies-only"])
     return run_jobs(con, jobs)
@@ -389,6 +405,7 @@ SHOW_COLS = {
     "duplicate_gamestats": ["GameID", "date", "away", "home", "side", "n"],
     "missing_player_log": ["GameID", "date", "away", "home"],
     "player_goals_mismatch": ["GameID", "date", "away", "home", "goals", "expected_goals"],
+    "short_player_log": ["GameID", "date", "away", "home", "side", "rows", "box_players"],
     "missing_goalie_stats": ["GameID", "date", "away", "home"],
     "wrong_b2b": ["GameID", "date", "away", "home", "HomeIsBackToBack", "exp_home_b2b",
                   "AwayIsBackToBack", "exp_away_b2b"],

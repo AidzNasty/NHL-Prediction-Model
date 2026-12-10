@@ -251,7 +251,7 @@ HEALTH_LABELS = {
     "wrong_winner": "Wrong winner", "ot_so_flag": "OT/shootout flags",
     "missing_gamestats": "Box scores missing", "wrong_shots": "Shot counts",
     "duplicate_gamestats": "Duplicate box scores", "missing_player_log": "Player logs missing",
-    "player_goals_mismatch": "Player goals != score", "missing_goalie_stats": "Goalie stats missing",
+    "player_goals_mismatch": "Player goals != score", "short_player_log": "Short lineups", "missing_goalie_stats": "Goalie stats missing",
     "wrong_b2b": "Back-to-back flags",
 }
 
