@@ -29,7 +29,8 @@ from sklearn.ensemble import GradientBoostingClassifier
 
 from db_features import get_connection
 from pit_features import load_games, build_feature_table
-from team_model import TeamModel, fit_winner
+from team_model import TeamModel, fit_winner, MODEL_VERSION
+from db_connection import ensure_columns
 
 STEP_DAYS = 7
 SEASON = "2025-26"
@@ -165,6 +166,7 @@ def main():
         con.close()
         return
 
+    ensure_columns(con, "Predictions", [("ModelVersion", "INTEGER")])
     print("\n  Writing updates...")
     for u in updates:
         con.execute("""
@@ -173,12 +175,12 @@ def main():
                 PredictedHomeScore = ?, PredictedAwayScore = ?,
                 ModelConfidencePct = ?, PredictedOT = ?,
                 HomeIceDifferential = ?, xGFDifferential = ?, GSAXDifferential = ?,
-                MLCorrect = ?, ActualOutcomeCorrect = ?
+                MLCorrect = ?, ActualOutcomeCorrect = ?, ModelVersion = ?
             WHERE GameID = ? AND Season = ?
         """, [u["wid"], u["wname"], u["hs"], u["as_"], u["conf"], u["is_ot"],
               u["homeice"], u["xgf"], u["gsax"],
               u["mlc"], (None if u["mlc"] is None else bool(u["mlc"])),
-              u["game_id"], season])
+              MODEL_VERSION, u["game_id"], season])
     print(f"  Updated {len(updates)} rows.")
 
     # Verify against DB
