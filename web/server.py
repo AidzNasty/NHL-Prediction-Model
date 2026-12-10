@@ -314,8 +314,10 @@ def api_today():
     fallback = False
     if preds.empty:
         latest = q(f"""
-            SELECT MAX(CAST(PredictionDate AS DATE)) AS d
-            FROM Predictions WHERE Season = '{SEASON}' AND PredictedWinner IS NOT NULL
+            SELECT MAX(CAST(g.GameDate AS DATE)) AS d
+            FROM Predictions p JOIN Games g ON g.GameID = p.GameID
+            WHERE p.Season = '{SEASON}' AND p.PredictedWinner IS NOT NULL
+              AND CAST(g.GameDate AS DATE) <= '{today}'
         """, ttl=300)
         if not latest.empty and latest.iloc[0]["d"] is not None:
             day = str(latest.iloc[0]["d"])[:10]
@@ -339,7 +341,6 @@ def api_today():
             FROM PlayerPredictions pp
             JOIN Players pl ON pp.PlayerID = pl.PlayerID
             WHERE pp.GameID = {gid}
-              AND CAST(pp.PredictionDate AS DATE) = '{day}'
             ORDER BY pp.PointProbability DESC
             LIMIT 12
         """)
@@ -412,7 +413,8 @@ def _today_query(day):
         FROM Predictions p
         JOIN Teams ht  ON p.HomeTeamID = ht.TeamID
         JOIN Teams awt ON p.AwayTeamID = awt.TeamID
-        WHERE CAST(p.PredictionDate AS DATE) = '{day}'
+        JOIN Games g   ON g.GameID = p.GameID
+        WHERE CAST(g.GameDate AS DATE) = '{day}'
           AND p.PredictedWinner IS NOT NULL
         ORDER BY p.GameID
     """)
@@ -425,7 +427,9 @@ def api_player_props():
     players = _props_query(day)
     if players.empty:
         latest = q(f"""
-            SELECT MAX(CAST(PredictionDate AS DATE)) AS d FROM PlayerPredictions
+            SELECT MAX(CAST(g.GameDate AS DATE)) AS d
+            FROM PlayerPredictions pp JOIN Games g ON g.GameID = pp.GameID
+            WHERE CAST(g.GameDate AS DATE) <= '{today}'
         """)
         if not latest.empty and latest.iloc[0]["d"] is not None:
             day = str(latest.iloc[0]["d"])[:10]
@@ -448,7 +452,8 @@ def _props_query(day):
         FROM PlayerPredictions pp
         JOIN Players pl ON pp.PlayerID = pl.PlayerID
         JOIN Teams t    ON pl.TeamID   = t.TeamID
-        WHERE CAST(pp.PredictionDate AS DATE) = '{day}'
+        JOIN Games g    ON g.GameID    = pp.GameID
+        WHERE CAST(g.GameDate AS DATE) = '{day}'
         ORDER BY pp.PointProbability DESC
     """)
 

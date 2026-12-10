@@ -371,7 +371,7 @@ def start_times(day):
     return out
 
 def puck_drop(utc):
-    if not utc:
+    if not isinstance(utc, str) or not utc:
         return "TBD"
     t = datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York"))
     return t.strftime("%I:%M %p").lstrip("0") + " ET"
@@ -454,7 +454,8 @@ if page == "Today's Games":
         FROM Predictions p
         JOIN Teams ht  ON p.HomeTeamID = ht.TeamID
         JOIN Teams awt ON p.AwayTeamID = awt.TeamID
-        WHERE CAST(p.PredictionDate AS DATE) = '{today}'
+        JOIN Games g   ON g.GameID = p.GameID
+        WHERE CAST(g.GameDate AS DATE) = '{today}'
           AND p.PredictedWinner IS NOT NULL
         ORDER BY p.PredictionID
     """)
@@ -578,7 +579,6 @@ if page == "Today's Games":
                     FROM PlayerPredictions pp
                     JOIN Players pl ON pp.PlayerID = pl.PlayerID
                     WHERE pp.GameID = {game_id}
-                      AND CAST(pp.PredictionDate AS DATE) = '{today}'
                     ORDER BY pp.PointProbability DESC
                     LIMIT 12
                 """)
@@ -618,7 +618,8 @@ elif page == "Player Props":
         FROM PlayerPredictions pp
         JOIN Players pl ON pp.PlayerID = pl.PlayerID
         JOIN Teams t    ON pl.TeamID   = t.TeamID
-        WHERE CAST(pp.PredictionDate AS DATE) = '{today}'
+        JOIN Games g    ON g.GameID    = pp.GameID
+        WHERE CAST(g.GameDate AS DATE) = '{today}'
         ORDER BY pp.PointProbability DESC
     """)
 
