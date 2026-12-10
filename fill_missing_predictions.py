@@ -42,7 +42,8 @@ from sklearn.ensemble import GradientBoostingClassifier
 
 from db_features import get_connection
 from pit_features import load_games, build_feature_table
-from team_model import TeamModel, fit_winner
+from team_model import TeamModel, fit_winner, MODEL_VERSION
+from db_connection import ensure_columns
 from pit_player_features import (
     load_player_games, prior_season_rates, build_opp_defense,
     compute_live_player_state, snapshot_player, _PlayerAcc,
@@ -109,6 +110,7 @@ def main():
         ap.error("specify --game-ids, --all-missing, or --dry-run")
 
     con = get_connection()
+    ensure_columns(con, "Predictions", [("ModelVersion", "INTEGER")])
     targets = find_missing_games(con, args.season, game_ids, need_players=not args.no_players)
     if not targets:
         print("No completed games missing predictions for the given scope.")
@@ -191,7 +193,8 @@ def main():
                                  round(conf*100, 2), bool(is_ot), homeice, xgf, gsax,
                                  round(lam_h, 2), round(lam_a, 2), bool(hb2b), bool(ab2b),
                                  pd.Timestamp(gdate).to_pydatetime(), args.season,
-                                 actual_winner, ah, aa, bool(aot), mlc, bool(mlc)])
+                                 actual_winner, ah, aa, bool(aot), mlc, bool(mlc),
+                                 MODEL_VERSION])
             print(f"  G{gid} {pd.Timestamp(gdate).date()}: {wname} ({conf:.0%}) "
                   f"{as_}-{hs}{' OT' if is_ot else ''} | actual {actual_winner} "
                   f"-> {'OK' if mlc else 'X'}")
@@ -244,8 +247,8 @@ def main():
                 ModelConfidencePct, PredictedOT, HomeIceDifferential, xGFDifferential, GSAXDifferential,
                 HomeProjectedGoals, AwayProjectedGoals, HomeIsBackToBack, AwayIsBackToBack,
                 PredictionDate, Season, ActualWinner, ActualHomeScore, ActualAwayScore, ActualOT,
-                MLCorrect, ActualOutcomeCorrect
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                MLCorrect, ActualOutcomeCorrect, ModelVersion
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, row)
     for row in player_inserts:
         con.execute("""

@@ -26,7 +26,8 @@ from db_features import (
     get_team_features, get_player_features, get_goalie_features
 )
 from player_model import PlayerModel
-from team_model   import TeamModel
+from team_model   import TeamModel, MODEL_VERSION
+from db_connection import ensure_columns
 
 # ── Args ──────────────────────────────────────────────────────
 parser = argparse.ArgumentParser()
@@ -45,6 +46,7 @@ print(f"  Mode: {'PREDICT ONLY' if args.predict_only else 'RETRAIN + PREDICT'}")
 # ── Connect ───────────────────────────────────────────────────
 print("\nConnecting to MotherDuck...")
 con = get_connection()
+ensure_columns(con, "Predictions", [("ModelVersion", "INTEGER")])
 print("Connected!")
 
 # ── Step 1: Train / Load models ───────────────────────────────
@@ -322,8 +324,8 @@ else:
                 HomeIceDifferential, xGFDifferential, GSAXDifferential,
                 HomeProjectedGoals, AwayProjectedGoals,
                 HomeIsBackToBack, AwayIsBackToBack,
-                PredictionDate, Season
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                PredictionDate, Season, ModelVersion
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, [
             pred_id, game_id, home_id, away_id,
             winner_team_id, winner,
@@ -337,6 +339,7 @@ else:
             home_b2b, away_b2b,
             datetime.now(),
             SEASON,
+            MODEL_VERSION,
         ])
 
         # Write player predictions
